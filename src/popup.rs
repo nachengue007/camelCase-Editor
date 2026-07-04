@@ -10,6 +10,7 @@ pub struct Popup {
   pub width: usize,
   pub height: usize,
   pub selected_line: Option<usize>,
+  #[allow(dead_code)]
   pub scroll: usize,
 }
 
