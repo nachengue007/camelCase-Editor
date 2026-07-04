@@ -30,6 +30,8 @@ impl Popup {
       "Ctrl + V -> Pegar",
       "Ctrl + S -> Guardar archivo",
       "Ctrl + O -> Abrir archivo",
+      "Ctrl + 1 -> Foco al editor",
+      "Ctrl + 2 -> Abrir/Foco al terminal",
       "Shift + Flechas -> Seleccionar",
       "Ctrl + Flechas -> Mover por palabra",
       "Inicio/Home -> Mover al principio de la linea",
