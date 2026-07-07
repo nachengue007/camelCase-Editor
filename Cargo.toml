@@ -2,12 +2,14 @@
 name = "camelCaseEditor"
 version = "0.3.0"
 edition = "2024"
-
+ 
 [dependencies]
 crossterm = "0.29.0"
-
+portable-pty = "0.8"
+ 
 [target.'cfg(windows)'.dependencies]
 clipboard-win = "5.4.1"
-
+ 
 [target.'cfg(not(windows))'.dependencies]
 arboard = "3"
+ 

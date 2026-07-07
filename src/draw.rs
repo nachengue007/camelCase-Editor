@@ -136,7 +136,7 @@ pub fn draw(
     execute!(stdout(), MoveTo(term_panel_x as u16, ui_lines as u16))?;
     execute!(stdout(), SetForegroundColor(Color::Black), SetBackgroundColor(Color::Red))?;
     let focus_marker = if terminal_focus { " [foco]" } else { "" };
-    let header = format!(" cmd{}  {}", focus_marker, term.cwd);
+    let header = format!(" {}{}  {}", term.shell, focus_marker, term.cwd);
     print!("{:<width$}", header, width = panel_width);
     execute!(stdout(), ResetColor)?;
 

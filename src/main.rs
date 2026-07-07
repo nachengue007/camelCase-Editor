@@ -29,6 +29,11 @@ use popup::PopupMode;
 mod terminal;
 use terminal::TerminalPane;
 
+/// En Windows, canonicalize() produce rutas \\?\C:\... que Node.js y otros programas rechazan.
+fn strip_unc(s: String) -> String {
+  if s.starts_with(r"\?") { s[4..].to_string() } else { s }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
   // Argumento opcional: directorio de trabajo inicial
   // Uso: camelCaseEditor.exe [directorio]
@@ -40,7 +45,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
       let path = Path::new(&arg);
       // Convertir a ruta absoluta para evitar confusiones al navegar
       std::fs::canonicalize(path)
-        .map(|p| p.to_string_lossy().to_string())
+        .map(|p| strip_unc(p.to_string_lossy().to_string()))
         .unwrap_or_else(|_| arg)  // Si falla (no existe), usar el arg tal cual
     })
     .unwrap_or_else(|| ".".to_string());
@@ -119,7 +124,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let next_dir = if entry == ".." {
                             let path = Path::new(&current_dir);
                             if let Ok(abs_path) = std::fs::canonicalize(path) {
-                                abs_path.parent().unwrap_or(Path::new(".")).to_string_lossy().to_string()
+                                strip_unc(abs_path.parent().unwrap_or(Path::new(".")).to_string_lossy().to_string())
                             } else {
                                 path.parent().unwrap_or(Path::new(".")).to_string_lossy().to_string()
                             }
@@ -154,7 +159,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let next_dir = if entry == ".." {
                         let path = Path::new(&current_dir);
                         if let Ok(abs_path) = std::fs::canonicalize(path) {
-                            abs_path.parent().unwrap_or(Path::new(".")).to_string_lossy().to_string()
+                            strip_unc(abs_path.parent().unwrap_or(Path::new(".")).to_string_lossy().to_string())
                         } else {
                             path.parent().unwrap_or(Path::new(".")).to_string_lossy().to_string()
                         }
@@ -412,7 +417,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
           // si el foco esta en la terminal
           if terminal_focus {
             if let Some(ref mut term) = terminal {
-              term.input.push(c);
+              if key.modifiers.contains(KeyModifiers::CONTROL) && c == 'c' {
+                term.send_interrupt();
+              } else {
+                // push_char envía el carácter al PTY inmediatamente
+                // evitando el beep que ocurre cuando el PTY no recibe input
+                term.push_char(c);
+              }
             }
           } else {
             if has_selection(&selection_start, &cursor) {
@@ -519,7 +530,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         KeyCode::Up => {
           if terminal_focus {
             if let Some(ref mut term) = terminal {
-              term.scroll_up();
+              if key.modifiers.contains(KeyModifiers::SHIFT) {
+                term.scroll_up();
+              } else {
+                term.history_prev();
+              }
             }
           } else {
             let selecting = key.modifiers.contains(KeyModifiers::SHIFT);
@@ -539,9 +554,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         KeyCode::Down => {
           if terminal_focus {
             if let Some(ref mut term) = terminal {
-              let visible = (crossterm::terminal::size().map(|(_, h)| h as usize).unwrap_or(24))
-                .saturating_sub(4);
-              term.scroll_down(visible);
+              if key.modifiers.contains(KeyModifiers::SHIFT) {
+                let visible = (crossterm::terminal::size().map(|(_, h)| h as usize).unwrap_or(24))
+                  .saturating_sub(4);
+                term.scroll_down(visible);
+              } else {
+                term.history_next();
+              }
             }
           } else {
             let selecting = key.modifiers.contains(KeyModifiers::SHIFT);
@@ -596,9 +615,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
           // ejecutar el comando en la terminal
           if terminal_focus {
             if let Some(ref mut term) = terminal {
-              let cmd = term.input.clone();
-              term.input.clear();
-              term.send_command(&cmd);
+              term.submit_input();
             }
           } else {
             // detectar el indent actual (espacios/tabs al inicio de la línea)
@@ -656,7 +673,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         KeyCode::Backspace => {
           if terminal_focus {
             if let Some(ref mut term) = terminal {
-              term.input.pop();
+              term.backspace();
             }
           } else {
           if has_selection(&selection_start, &cursor) {
@@ -706,7 +723,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         scroll_y = cursor.y + 1 - visible_lines;
       }
 
-      // drena output pendiente del proceso terminal
+      // drena output pendiente del PTY
       if let Some(ref mut term) = terminal {
         term.poll();
       }
