@@ -88,26 +88,31 @@ fn is_editor_shortcut(key: &KeyEvent) -> bool {
   }
 }
 
+/// Carpeta con la que arranca el editor.
+/// Con argumento: esa carpeta, como ruta absoluta. Sin argumento: la carpeta del usuario
+/// (C:\Users\usuario en Windows, /home/usuario en Linux); si no se puede saber cuál es,
+/// la carpeta desde donde se ejecutó.
+fn start_dir(arg: Option<String>) -> String {
+  if let Some(arg) = arg {
+    // Convertir a ruta absoluta para evitar confusiones al navegar
+    return std::fs::canonicalize(&arg)
+      .map(|p| strip_unc(p.to_string_lossy().to_string()))
+      .unwrap_or(arg); // Si falla (no existe), usar el arg tal cual
+  }
+  std::env::home_dir()
+    .filter(|home| home.is_dir())
+    .or_else(|| std::env::current_dir().ok())
+    .map(|p| strip_unc(p.to_string_lossy().to_string()))
+    .unwrap_or_else(|| ".".to_string())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
   // Argumento opcional: directorio de trabajo inicial
   // Uso: camelCaseEditor.exe [directorio]
   // Ej:  camelCaseEditor.exe C:\Users\nacho\Desktop\proyecto
   // Ej:  camelCaseEditor.exe ../proyecto
-  let mut current_dir = std::env::args()
-    .nth(1)
-    .map(|arg| {
-      let path = Path::new(&arg);
-      // Convertir a ruta absoluta para evitar confusiones al navegar
-      std::fs::canonicalize(path)
-        .map(|p| strip_unc(p.to_string_lossy().to_string()))
-        .unwrap_or_else(|_| arg)  // Si falla (no existe), usar el arg tal cual
-    })
-    // sin argumento: la carpeta actual, como ruta absoluta para mostrarla completa
-    .unwrap_or_else(|| {
-      std::env::current_dir()
-        .map(|p| strip_unc(p.to_string_lossy().to_string()))
-        .unwrap_or_else(|_| ".".to_string())
-    });
+  // Sin argumento: la carpeta del usuario (C:\Users\usuario, /home/usuario)
+  let mut current_dir = start_dir(std::env::args().nth(1));
 
   // Si el programa entra en pánico, primero se restaura la consola y después se
   // imprime el mensaje del pánico; si no, el mensaje queda en la pantalla alternativa
@@ -760,6 +765,21 @@ mod tests {
     assert_eq!(file_label(&f, true, "C:\\x"), "C:\\notas\\a.txt [modificado]");
     assert_eq!(file_label(&None, false, "C:\\x"), "[sin nombre] | C:\\x");
     assert_eq!(file_label(&None, true, "C:\\x"), "[sin nombre] [modificado] | C:\\x");
+  }
+
+  #[test]
+  fn sin_argumento_arranca_en_la_carpeta_del_usuario() {
+    let home = std::env::home_dir().unwrap();
+    assert_eq!(start_dir(None), home.to_string_lossy());
+  }
+
+  #[test]
+  fn con_argumento_arranca_en_esa_carpeta() {
+    let dir = std::env::temp_dir();
+    let expected = strip_unc(std::fs::canonicalize(&dir).unwrap().to_string_lossy().to_string());
+    assert_eq!(start_dir(Some(dir.to_string_lossy().to_string())), expected);
+    // una carpeta que no existe queda tal cual
+    assert_eq!(start_dir(Some("no/existe".into())), "no/existe");
   }
 
   #[test]
