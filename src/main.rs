@@ -1,5 +1,6 @@
 use std::io::{ stdout };
 use crossterm::execute;
+use crossterm::cursor::Show;
 use crossterm::event::{ Event, KeyCode, KeyEventKind, KeyModifiers, poll, read };
 use std::time::Duration;
 use crossterm::terminal::{ EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode, size };
@@ -29,6 +30,23 @@ use popup::PopupMode;
 mod terminal;
 use terminal::TerminalPane;
 
+/// Devuelve la consola a su estado normal: sale de la pantalla alternativa,
+/// muestra el cursor y desactiva el raw mode. Se puede llamar más de una vez.
+fn restore_terminal() {
+  let _ = execute!(stdout(), LeaveAlternateScreen, Show);
+  let _ = disable_raw_mode();
+}
+
+/// Restaura la consola cuando se destruye, así también se restaura si main()
+/// sale antes de tiempo por un error (con `?`).
+struct TerminalGuard;
+
+impl Drop for TerminalGuard {
+  fn drop(&mut self) {
+    restore_terminal();
+  }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
   // Argumento opcional: directorio de trabajo inicial
   // Uso: camelCaseEditor.exe [directorio]
@@ -45,7 +63,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     })
     .unwrap_or_else(|| ".".to_string());
 
+  // Si el programa entra en pánico, primero se restaura la consola y después se
+  // imprime el mensaje del pánico; si no, el mensaje queda en la pantalla alternativa
+  // (y se borra al salir) y la consola queda en raw mode.
+  let default_hook = std::panic::take_hook();
+  std::panic::set_hook(Box::new(move |info| {
+    restore_terminal();
+    default_hook(info);
+  }));
+
   enable_raw_mode()?;
+  let _guard = TerminalGuard;
 
   execute!(stdout(),EnterAlternateScreen)?;
 
@@ -63,7 +91,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   let mut terminal: Option<TerminalPane> = None;
   let mut terminal_focus = false;
 
-  draw(&lines, &cursor, selection_start, scroll_x, scroll_y, 2, &popup, &popup_input, &current_dir, &terminal, terminal_focus, Redraw::ALL)?;
+  // Mensaje (error o aviso) que se muestra en la barra de estado hasta la próxima tecla
+  let mut message: Option<String> = None;
+
+  draw(&lines, &cursor, selection_start, scroll_x, scroll_y, 2, &popup, &popup_input, &current_dir, &terminal, terminal_focus, message.as_deref(), Redraw::ALL)?;
 
   loop {
     // Con la terminal abierta se espera una tecla como máximo 16ms (~60 veces por segundo)
@@ -74,7 +105,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
       // si llego output nuevo, redibujar solo el panel de la terminal
       let had_output = terminal.as_mut().is_some_and(|term| term.poll());
       if had_output {
-        draw(&lines, &cursor, selection_start, scroll_x, scroll_y, 2, &popup, &popup_input, &current_dir, &terminal, terminal_focus, Redraw::TERMINAL)?;
+        draw(&lines, &cursor, selection_start, scroll_x, scroll_y, 2, &popup, &popup_input, &current_dir, &terminal, terminal_focus, message.as_deref(), Redraw::TERMINAL)?;
       }
       continue;
     }
@@ -83,7 +114,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // al redimensionar la ventana cambia todo el layout
     if let Event::Resize(_, _) = event {
-      draw(&lines, &cursor, selection_start, scroll_x, scroll_y, 2, &popup, &popup_input, &current_dir, &terminal, terminal_focus, Redraw::ALL)?;
+      draw(&lines, &cursor, selection_start, scroll_x, scroll_y, 2, &popup, &popup_input, &current_dir, &terminal, terminal_focus, message.as_deref(), Redraw::ALL)?;
       continue;
     }
 
@@ -91,6 +122,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
       if key.kind != KeyEventKind::Press {
         continue;
       }
+
+      // el mensaje de la barra de estado dura hasta la próxima tecla
+      let had_message = message.take().is_some();
 
       if !popup.is_none() {
         match key.code {
@@ -106,9 +140,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                   // "Guardar como:" está seleccionado: guardar con el nombre del input
                   None => {
                     let save_path = Path::new(&current_dir).join(&popup_input).to_string_lossy().to_string();
-                    if let Err(e) = save_file(&save_path, &lines) {
-                        eprintln!("Error al guardar -> {}", e);
-                    }
+                    message = Some(match save_file(&save_path, &lines) {
+                        Ok(()) => format!("Guardado en {}", save_path),
+                        Err(e) => format!("Error al guardar -> {}", e),
+                    });
                     popup = None;
                     popup_input.clear();
                   }
@@ -135,7 +170,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 current_dir = next_dir;
                                 popup = Some(PopupMode::Save { selected: None, entries: new_entries, scroll_y: 0 });
                             }
-                            Err(e) => eprintln!("Error al enlistar -> {}", e),
+                            Err(e) => message = Some(format!("Error al enlistar -> {}", e)),
                         }
                     } else {
                         // Seleccionó un archivo existente: poner su nombre en el input y subir a "Guardar como:"
@@ -170,7 +205,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             current_dir = next_dir;
                             popup = Some(PopupMode::Open { selected: 0, entries: new_entries, scroll_y: 0 });
                         }
-                        Err(e) => eprintln!("Error al enlistar -> {}", e),
+                        Err(e) => message = Some(format!("Error al enlistar -> {}", e)),
                     }
                 } else {
                     match open_file(&full_path_str) {
@@ -186,7 +221,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                               current_dir = parent.to_string_lossy().to_string();
                           }
                         }
-                        Err(e) => eprintln!("Error al abrir -> {}", e),
+                        Err(e) => message = Some(format!("Error al abrir -> {}", e)),
                     }
                 }
               }
@@ -313,6 +348,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
           &current_dir,
           &terminal,
           terminal_focus,
+          message.as_deref(),
           what,
         )?;
         continue;
@@ -336,7 +372,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if terminal.is_none() {
               match TerminalPane::new(&current_dir) {
                 Ok(t) => { terminal = Some(t); terminal_focus = true; scroll_x = 0; }
-                Err(e) => eprintln!("Error al abrir terminal -> {}", e),
+                Err(e) => message = Some(format!("Error al abrir terminal -> {}", e)),
               }
             } else if !terminal_focus {
               terminal_focus = true;
@@ -408,7 +444,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                   popup_input.clear();
                   what = Redraw::POPUP;
               }
-              Err(e) => eprintln!("Error al listar directorio -> {}", e),
+              Err(e) => message = Some(format!("Error al listar directorio -> {}", e)),
           }
         }
 
@@ -422,7 +458,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     popup_input.clear();
                     what = Redraw::POPUP;
                 }
-                Err(e) => eprintln!("Error al listar directorio -> {}", e),
+                Err(e) => message = Some(format!("Error al listar directorio -> {}", e)),
             }
         },
         
@@ -745,12 +781,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         what = what.merge(Redraw::TERMINAL);
       }
 
-      draw(&lines, &cursor, selection_start, scroll_x, scroll_y, 2, &popup, &popup_input, &current_dir, &terminal, terminal_focus, what)?;
+      // si apareció o se fue un mensaje, redibujar la barra de estado
+      if had_message || message.is_some() {
+        what = what.merge(Redraw::STATUS);
+      }
+
+      draw(&lines, &cursor, selection_start, scroll_x, scroll_y, 2, &popup, &popup_input, &current_dir, &terminal, terminal_focus, message.as_deref(), what)?;
     }
   }
 
-  execute!(stdout(),LeaveAlternateScreen)?;
-
-  disable_raw_mode()?;
+  // _guard restaura la consola al salir de main()
   Ok(())
 }

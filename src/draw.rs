@@ -30,8 +30,10 @@ impl Redraw {
   pub const EDITOR: Redraw = Redraw { full: false, editor: true, terminal: false, status: true };
   /// Output nuevo, input o foco de la terminal.
   pub const TERMINAL: Redraw = Redraw { full: false, editor: false, terminal: true, status: false };
+  /// Solo la barra de estado (por ejemplo, para mostrar u ocultar un mensaje).
+  pub const STATUS: Redraw = Redraw { full: false, editor: false, terminal: false, status: true };
   /// Navegación dentro de un popup (+ status, que muestra el directorio actual).
-  pub const POPUP: Redraw = Redraw { full: false, editor: false, terminal: false, status: true };
+  pub const POPUP: Redraw = Redraw::STATUS;
 
   /// Combina dos pedidos de redibujado.
   pub fn merge(self, other: Redraw) -> Redraw {
@@ -97,6 +99,7 @@ pub fn draw(
   path: &str,
   terminal: &Option<TerminalPane>,
   terminal_focus: bool,
+  message: Option<&str>,
   what: Redraw,
 ) -> DrawResult {
   let layout = Layout::new(terminal.is_some(), ui_lines)?;
@@ -126,7 +129,7 @@ pub fn draw(
   }
 
   if what.full || what.status {
-    draw_status(&mut out, &layout, cursor, scroll_x, scroll_y, path)?;
+    draw_status(&mut out, &layout, cursor, scroll_x, scroll_y, path, message)?;
   }
 
   // El popup va último para que quede por encima de lo que se haya redibujado
@@ -282,13 +285,21 @@ fn draw_status(
   scroll_x: usize,
   scroll_y: usize,
   path: &str,
+  message: Option<&str>,
 ) -> DrawResult {
-  let status = format!(
-    " Linea {} | Columna {} | Scroll X:{} Y:{} | Path {}",
-    cursor.y + 1, cursor.x + 1, scroll_x, scroll_y, path
-  );
+  // si hay un mensaje (error o aviso) se muestra en lugar del status normal, en otro color
+  let (status, bg) = match message {
+    Some(msg) => (format!(" {}", msg), Color::Yellow),
+    None => (
+      format!(
+        " Linea {} | Columna {} | Scroll X:{} Y:{} | Path {}",
+        cursor.y + 1, cursor.x + 1, scroll_x, scroll_y, path
+      ),
+      Color::Red,
+    ),
+  };
   let status_y = layout.height.saturating_sub(1) as u16;
-  queue!(out, MoveTo(0, status_y), SetForegroundColor(Color::Black), SetBackgroundColor(Color::Red))?;
+  queue!(out, MoveTo(0, status_y), SetForegroundColor(Color::Black), SetBackgroundColor(bg))?;
   // fit_width: si el path es largo se corta en vez de pasarse de línea
   write!(out, "{}", fit_width(&status, layout.width))?;
   queue!(out, ResetColor)?;
