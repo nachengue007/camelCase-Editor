@@ -1,7 +1,7 @@
 use std::io::stdout;
 
 use crate::picker::{ Picker, Row, VISIBLE };
-use crate::utils::{ fit_width, tail_fit };
+use crate::utils::{ fit_width, tail_fit, wrap_text };
 use crossterm::{cursor::MoveTo, queue, style::{Color, ResetColor, SetForegroundColor, SetBackgroundColor}};
 
 /// Cómo se dibuja una línea del popup
@@ -65,6 +65,8 @@ impl Popup {
       "Ctrl + C -> Copiar",
       "Ctrl + X -> Cortar",
       "Ctrl + V -> Pegar",
+      "Ctrl + Z -> Deshacer",
+      "Ctrl + Y -> Rehacer",
       "Ctrl + S -> Guardar (pregunta el nombre si es nuevo)",
       "Ctrl + G -> Guardar como",
       "Ctrl + O -> Abrir archivo o elegir carpeta",
@@ -93,8 +95,26 @@ impl Popup {
   }
 }
 
-/// Selector de archivos: carpeta, campo de texto, lista filtrada y línea de estado
-fn picker_popup(title: &str, picker: &Picker, saving: bool) -> Popup {
+/// Aviso (guardado, errores, cambios sin guardar...). Enter o Esc lo cierran; otra tecla lo cierra y hace lo suyo.
+pub fn message_popup(text: &str) -> Popup {
+  const MAX_TEXT: usize = 60;
+  const FOOTER: &str = "Enter o Esc cerrar";
+  let lines = wrap_text(text, MAX_TEXT);
+  let longest = lines.iter().map(|l| l.chars().count()).max().unwrap_or(0);
+  let text_width = longest.max(FOOTER.chars().count()).min(MAX_TEXT);
+  Popup {
+    title: "Aviso".to_string(),
+    height: lines.len() + 6,
+    lines: lines.into_iter().map(|l| PopupLine::new(l, LineStyle::Normal)).collect(),
+    footer: FOOTER.to_string(),
+    width: text_width + 4,
+    selected_line: None,
+  }
+}
+
+/// Selector de archivos: carpeta, campo de texto, lista filtrada y línea de estado.
+/// `message`: aviso que se muestra en la línea de estado (ej. un error al guardar)
+fn picker_popup(title: &str, picker: &Picker, saving: bool, message: Option<&str>) -> Popup {
   let mut lines = vec![
     PopupLine::new(tail_fit(&picker.dir, PICKER_TEXT), LineStyle::Dim),
     PopupLine::new(picker.query.clone(), LineStyle::Input),
@@ -131,7 +151,11 @@ fn picker_popup(title: &str, picker: &Picker, saving: bool) -> Popup {
   } else {
     String::new()
   };
-  lines.push(PopupLine::new(status, LineStyle::Dim));
+  // un aviso (ej. "Escribí un nombre") va en la línea de estado, en otro color
+  match message {
+    Some(msg) => lines.push(PopupLine::new(msg, LineStyle::Warn)),
+    None => lines.push(PopupLine::new(status, LineStyle::Dim)),
+  }
 
   Popup {
     title: title.to_string(),
@@ -167,11 +191,12 @@ fn confirm_popup(path: &str) -> Popup {
 }
 
 impl PopupMode {
-  pub fn to_popup(&self) -> Popup {
+  /// `message`: aviso pendiente; los popups que tienen lugar lo muestran adentro
+  pub fn to_popup(&self, message: Option<&str>) -> Popup {
     match self {
       PopupMode::Save { confirm: Some(path), .. } => confirm_popup(path),
-      PopupMode::Save { picker, confirm: None } => picker_popup("Guardar archivo", picker, true),
-      PopupMode::Open { picker } => picker_popup("Abrir archivo o carpeta", picker, false),
+      PopupMode::Save { picker, confirm: None } => picker_popup("Guardar archivo", picker, true, message),
+      PopupMode::Open { picker } => picker_popup("Abrir archivo o carpeta", picker, false, message),
       PopupMode::Help => Popup::help(),
     }
   }
@@ -290,9 +315,9 @@ mod tests {
 
   #[test]
   fn el_selector_tiene_siempre_el_mismo_alto() {
-    let pocos = PopupMode::Open { picker: Picker::new("/x", entries(), "", false) }.to_popup();
+    let pocos = PopupMode::Open { picker: Picker::new("/x", entries(), "", false) }.to_popup(None);
     let muchos: Vec<String> = (0..40).map(|i| format!("f{}.txt", i)).collect();
-    let muchos = PopupMode::Open { picker: Picker::new("/x", muchos, "", false) }.to_popup();
+    let muchos = PopupMode::Open { picker: Picker::new("/x", muchos, "", false) }.to_popup(None);
     assert_eq!(pocos.lines.len(), muchos.lines.len());
     // todas las líneas entran entre el título y el pie
     assert!(pocos.lines.len() <= pocos.height - 5);
@@ -302,7 +327,7 @@ mod tests {
 
   #[test]
   fn la_seleccion_apunta_a_la_fila_correcta() {
-    let p = PopupMode::Save { picker: Picker::new("/x", entries(), "notas.txt", true), confirm: None }.to_popup();
+    let p = PopupMode::Save { picker: Picker::new("/x", entries(), "notas.txt", true), confirm: None }.to_popup(None);
     let sel = p.selected_line.unwrap();
     assert_eq!(p.lines[sel].text, "  notas.txt");
     assert!(p.footer.starts_with("Enter reemplazar"));
@@ -311,9 +336,32 @@ mod tests {
   #[test]
   fn la_confirmacion_tiene_el_mismo_tamano() {
     let picker = Picker::new("/x", entries(), "", true);
-    let normal = PopupMode::Save { picker: picker.clone(), confirm: None }.to_popup();
-    let confirm = PopupMode::Save { picker, confirm: Some("/x/notas.txt".into()) }.to_popup();
+    let normal = PopupMode::Save { picker: picker.clone(), confirm: None }.to_popup(None);
+    let confirm = PopupMode::Save { picker, confirm: Some("/x/notas.txt".into()) }.to_popup(None);
     assert_eq!((normal.width, normal.height), (confirm.width, confirm.height));
     assert!(confirm.lines.iter().any(|l| l.text.contains("\"notas.txt\" ya existe")));
+  }
+
+  #[test]
+  fn el_aviso_se_adapta_al_texto() {
+    let corto = message_popup("Guardado");
+    assert_eq!(corto.lines.len(), 1);
+    // nunca más angosto que el pie
+    assert!(corto.width >= "Enter o Esc cerrar".chars().count() + 4);
+
+    let largo = message_popup("Hay cambios sin guardar.\nCtrl+Q otra vez: salir sin guardar\nCtrl+S: guardar");
+    assert_eq!(largo.lines.len(), 3);
+    assert_eq!(largo.height, 3 + 6);
+    // todas las líneas entran en el recuadro
+    assert!(largo.lines.iter().all(|l| l.text.chars().count() <= largo.width - 4));
+  }
+
+  #[test]
+  fn el_aviso_va_adentro_del_selector() {
+    let picker = Picker::new("/x", entries(), "", true);
+    let p = PopupMode::Save { picker, confirm: None }.to_popup(Some("Escribí un nombre para el archivo"));
+    let last = p.lines.last().unwrap();
+    assert_eq!(last.text, "Escribí un nombre para el archivo");
+    assert_eq!(last.style, LineStyle::Warn);
   }
 }

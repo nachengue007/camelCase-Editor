@@ -33,6 +33,9 @@ use picker::{ Picker, PickerEvent };
 mod terminal;
 use terminal::TerminalPane;
 
+mod history;
+use history::{ EditKind, History, Snapshot };
+
 /// Devuelve la consola a su estado normal: sale de la pantalla alternativa,
 /// muestra el cursor y desactiva el raw mode. Se puede llamar más de una vez.
 fn restore_terminal() {
@@ -106,6 +109,30 @@ fn start_dir(arg: Option<String>) -> String {
     .unwrap_or_else(|| ".".to_string())
 }
 
+/// Qué tipo de cambio puede hacer esta tecla en el editor (para deshacer).
+/// None si la tecla no modifica el texto (moverse, atajos, etc.).
+fn edit_kind(key: &KeyEvent, selecting: bool) -> Option<EditKind> {
+  let ctrl_only = key.modifiers.contains(KeyModifiers::CONTROL)
+    && !key.modifiers.contains(KeyModifiers::ALT);
+  match key.code {
+    KeyCode::Char('x' | 'v') if ctrl_only => Some(EditKind::Other),
+    KeyCode::Char(_) if ctrl_only => None,
+    // escribir sobre una selección la reemplaza: es un paso propio
+    KeyCode::Char(_) if selecting => Some(EditKind::Other),
+    KeyCode::Char(c) => Some(EditKind::Typing { space: c.is_whitespace() }),
+    KeyCode::Backspace if selecting => Some(EditKind::Other),
+    KeyCode::Backspace => Some(EditKind::Deleting),
+    KeyCode::Enter => Some(EditKind::Other),
+    _ => None,
+  }
+}
+
+/// Ctrl+Y o Ctrl+Shift+Z rehacen; Ctrl+Z deshace.
+/// Con Bloq Mayús la Z llega como 'Z' pero sin Shift: tiene que seguir deshaciendo.
+fn is_redo_key(key: &KeyEvent) -> bool {
+  matches!(key.code, KeyCode::Char('y' | 'Y')) || key.modifiers.contains(KeyModifiers::SHIFT)
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
   // Argumento opcional: directorio de trabajo inicial
   // Uso: camelCaseEditor.exe [directorio]
@@ -148,6 +175,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   let mut current_file: Option<String> = None;
   // true si hay cambios sin guardar
   let mut dirty = false;
+  // deshacer / rehacer
+  let mut history = History::new();
   // Acción peligrosa que se avisó y espera confirmación repitiendo la tecla ('q' u 'o')
   let mut pending_confirm: Option<char> = None;
 
@@ -189,6 +218,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
       let had_message = message.take().is_some();
       // la confirmación vale solo si es la tecla inmediatamente siguiente al aviso
       let confirmed = pending_confirm.take();
+
+      // Enter o Esc solo cierran el recuadro de aviso (sin saltar de línea ni nada);
+      // cualquier otra tecla lo cierra y además hace lo suyo, para seguir escribiendo
+      if had_message && popup.is_none() && matches!(key.code, KeyCode::Enter | KeyCode::Esc) {
+        draw(&lines, &cursor, selection_start, scroll_x, scroll_y, 2, &popup, &file_label(&current_file, dirty, &current_dir), &terminal, terminal_focus, None, Redraw::ALL)?;
+        continue;
+      }
 
       if let Some(mode) = popup.as_mut() {
         // Lo que toca el disco se decide adentro del match y se hace después,
@@ -264,6 +300,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
           match save_file(&path, &lines) {
             Ok(()) => {
               message = Some(format!("Guardado en {}", path));
+              history.mark_saved();
               if let Some(parent) = Path::new(&path).parent() {
                 current_dir = parent.to_string_lossy().to_string();
               }
@@ -280,6 +317,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
           match open_file(&path) {
             Ok(new_lines) => {
               lines = new_lines;
+              history = History::new();
               cursor = CursorPos { x: 0, y: 0 };
               scroll_x = 0;
               scroll_y = 0;
@@ -309,6 +347,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
       // por defecto se redibuja la región que tiene el foco;
       // las teclas que afectan a otra región lo cambian más abajo
       let mut what = if terminal_focus { Redraw::TERMINAL } else { Redraw::EDITOR };
+
+      // deshacer: foto del texto antes de una tecla que lo puede cambiar
+      let edit = if terminal_focus { None } else { edit_kind(&key, has_selection(&selection_start, &cursor)) };
+      let before = edit.map(|_| Snapshot::new(&lines, cursor, selection_start));
 
       match key.code {
         // Con el foco en la terminal las teclas van al shell, salvo los atajos del editor.
@@ -371,7 +413,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
           if key.modifiers.contains(KeyModifiers::CONTROL)
           /* && key.modifiers.contains(KeyModifiers::ALT) */ => {
           if dirty && confirmed != Some('q') {
-            message = Some("Hay cambios sin guardar: Ctrl+Q otra vez para salir sin guardar, Ctrl+S para guardar".to_string());
+            message = Some("Hay cambios sin guardar.\nCtrl+Q otra vez: salir sin guardar\nCtrl+S: guardar".to_string());
             pending_confirm = Some('q');
           } else {
             break;
@@ -427,6 +469,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             match save_file(&path, &lines) {
               Ok(()) => {
                 dirty = false;
+                history.mark_saved();
                 message = Some(format!("Guardado en {}", path));
               }
               Err(e) => message = Some(format!("Error al guardar -> {}", e)),
@@ -459,7 +502,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         KeyCode::Char('o')
           if key.modifiers.contains(KeyModifiers::CONTROL) => {
             if dirty && confirmed != Some('o') {
-              message = Some("Hay cambios sin guardar: Ctrl+O otra vez para abrir otro archivo igual, Ctrl+S para guardar".to_string());
+              message = Some("Hay cambios sin guardar.\nCtrl+O otra vez: abrir otro archivo igual\nCtrl+S: guardar".to_string());
               pending_confirm = Some('o');
             } else {
               match list_directory(&current_dir) {
@@ -472,6 +515,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         },
         
+        // deshacer (Ctrl+Z) y rehacer (Ctrl+Y o Ctrl+Shift+Z)
+        KeyCode::Char('z' | 'Z' | 'y' | 'Y')
+          if key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::ALT) =>
+        {
+          let is_redo = is_redo_key(&key);
+          let now = Snapshot::new(&lines, cursor, selection_start);
+          let restored = if is_redo { history.redo(now) } else { history.undo(now) };
+          match restored {
+            Some(snap) => {
+              lines = snap.lines;
+              cursor = snap.cursor;
+              selection_start = snap.selection;
+              dirty = history.is_dirty();
+            }
+            None if is_redo => message = Some("No hay nada para rehacer".to_string()),
+            None => message = Some("No hay nada para deshacer".to_string()),
+          }
+        }
+
         // escribir
         KeyCode::Char(c) => {
           dirty = true;
@@ -719,6 +782,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ => {}
       }
 
+      // si la tecla cambió el texto, queda en el historial; si no, se corta el grupo
+      // (por ejemplo, moverse entre dos palabras escritas las separa al deshacer)
+      match (edit, before) {
+        (Some(kind), Some(snap)) if snap.lines != lines => history.push(kind, snap),
+        (Some(_), _) => {}
+        _ => history.break_group(),
+      }
+
       let (term_width, term_height) = size()?;
       let visible_lines = term_height as usize - (2 + 1);
 
@@ -751,9 +822,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         what = what.merge(Redraw::TERMINAL);
       }
 
-      // si apareció o se fue un mensaje, redibujar la barra de estado
-      if had_message || message.is_some() {
-        what = what.merge(Redraw::STATUS);
+      // si se cerró un aviso hay que redibujar todo lo que tapaba su recuadro
+      // (si aparece uno nuevo no hace falta: los popups se dibujan siempre al final)
+      if had_message {
+        what = Redraw::ALL;
       }
 
       draw(&lines, &cursor, selection_start, scroll_x, scroll_y, 2, &popup, &file_label(&current_file, dirty, &current_dir), &terminal, terminal_focus, message.as_deref(), what)?;
@@ -790,6 +862,40 @@ mod tests {
     assert_eq!(start_dir(Some(dir.to_string_lossy().to_string())), expected);
     // una carpeta que no existe queda tal cual
     assert_eq!(start_dir(Some("no/existe".into())), "no/existe");
+  }
+
+  #[test]
+  fn ctrl_z_deshace_aunque_este_bloq_mayus() {
+    let ctrl = KeyModifiers::CONTROL;
+    let key = |c, m| KeyEvent::new(KeyCode::Char(c), m);
+    assert!(!is_redo_key(&key('z', ctrl)));
+    assert!(!is_redo_key(&key('Z', ctrl))); // Bloq Mayús
+    assert!(is_redo_key(&key('Z', ctrl | KeyModifiers::SHIFT)));
+    assert!(is_redo_key(&key('y', ctrl)));
+    assert!(is_redo_key(&key('Y', ctrl))); // Bloq Mayús
+  }
+
+  #[test]
+  fn edit_kind_clasifica_las_teclas() {
+    use crossterm::event::KeyEvent;
+    let k = |code, m| edit_kind(&KeyEvent::new(code, m), false);
+    let none = KeyModifiers::NONE;
+    let ctrl = KeyModifiers::CONTROL;
+
+    assert_eq!(k(KeyCode::Char('a'), none), Some(EditKind::Typing { space: false }));
+    assert_eq!(k(KeyCode::Char(' '), none), Some(EditKind::Typing { space: true }));
+    assert_eq!(k(KeyCode::Backspace, none), Some(EditKind::Deleting));
+    assert_eq!(k(KeyCode::Enter, none), Some(EditKind::Other));
+    assert_eq!(k(KeyCode::Char('v'), ctrl), Some(EditKind::Other));
+    // atajos y movimientos no cambian el texto
+    assert_eq!(k(KeyCode::Char('z'), ctrl), None);
+    assert_eq!(k(KeyCode::Char('s'), ctrl), None);
+    assert_eq!(k(KeyCode::Left, none), None);
+    // AltGr (Ctrl+Alt) escribe un caracter
+    assert_eq!(k(KeyCode::Char('@'), ctrl | KeyModifiers::ALT), Some(EditKind::Typing { space: false }));
+    // con algo seleccionado, escribir o borrar es un paso propio
+    assert_eq!(edit_kind(&KeyEvent::new(KeyCode::Char('a'), none), true), Some(EditKind::Other));
+    assert_eq!(edit_kind(&KeyEvent::new(KeyCode::Backspace, none), true), Some(EditKind::Other));
   }
 
   #[test]

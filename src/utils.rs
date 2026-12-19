@@ -34,6 +34,40 @@ pub fn fit_width(s: &str, width: usize) -> String {
  
 /// Si el texto tiene más de `max` caracteres, deja solo el final con "…" adelante.
 /// Sirve para rutas largas, donde lo importante es la última parte.
+/// Parte un texto en líneas de como mucho `width` caracteres, cortando entre palabras.
+/// Respeta los '\n' del texto; una palabra más larga que el ancho (ej. una ruta) se corta.
+pub fn wrap_text(text: &str, width: usize) -> Vec<String> {
+  let width = width.max(1);
+  let mut out = Vec::new();
+  for paragraph in text.split('\n') {
+    let mut line = String::new();
+    let mut line_len = 0;
+    for word in paragraph.split(' ').filter(|w| !w.is_empty()) {
+      let mut word: Vec<char> = word.chars().collect();
+      // si no entra en lo que queda de la línea, empezar otra
+      if line_len > 0 && line_len + 1 + word.len() > width {
+        out.push(std::mem::take(&mut line));
+        line_len = 0;
+      }
+      // palabra más larga que una línea entera: se corta en pedazos
+      // (si la línea tenía algo ya se cerró arriba, así que acá empieza vacía)
+      while word.len() > width {
+        let rest = word.split_off(width);
+        out.push(word.iter().collect());
+        word = rest;
+      }
+      if line_len > 0 {
+        line.push(' ');
+        line_len += 1;
+      }
+      line_len += word.len();
+      line.extend(word);
+    }
+    out.push(line);
+  }
+  out
+}
+
 pub fn tail_fit(s: &str, max: usize) -> String {
   let len = s.chars().count();
   if len <= max {
@@ -75,6 +109,21 @@ pub fn get_windows_clipboard() -> Option<String> {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn wrap_text_corta_entre_palabras() {
+    assert_eq!(wrap_text("hola mundo que tal", 10), ["hola mundo", "que tal"]);
+    assert_eq!(wrap_text("uno\ndos", 20), ["uno", "dos"]);
+    assert_eq!(wrap_text("", 20), [""]);
+  }
+
+  #[test]
+  fn wrap_text_corta_palabras_largas() {
+    // una ruta sin espacios no entra: se parte en pedazos del ancho
+    assert_eq!(wrap_text("en C:\\carpeta\\archivo.txt", 10), ["en", "C:\\carpeta", "\\archivo.t", "xt"]);
+    // cuenta caracteres, no bytes
+    assert_eq!(wrap_text("ñññññ ñ", 5), ["ñññññ", "ñ"]);
+  }
 
   #[test]
   fn char_to_byte_idx_ascii() {

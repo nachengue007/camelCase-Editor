@@ -6,7 +6,7 @@ use crossterm::style::{ Attribute, Color, ResetColor, SetAttribute, SetBackgroun
 
 use crate::CursorPos;
 use crate::PopupMode;
-use crate::popup::draw_popup;
+use crate::popup::{ draw_popup, message_popup };
 use crate::terminal::TerminalPane;
 use crate::utils::fit_width;
 
@@ -141,13 +141,18 @@ pub fn draw(
   }
 
   if what.full || what.status {
-    draw_status(&mut out, &layout, cursor, scroll_x, scroll_y, file_label, message)?;
+    draw_status(&mut out, &layout, cursor, scroll_x, scroll_y, file_label)?;
   }
 
   // El popup va último para que quede por encima de lo que se haya redibujado
+  // Los avisos van en un popup: adentro del popup abierto si hay uno (guardar/abrir),
+  // si no en un recuadro propio que se cierra con la próxima tecla
   if let Some(mode) = popup {
-    let popup_data = mode.to_popup();
+    let popup_data = mode.to_popup(message);
     draw_popup(&popup_data, layout.width, layout.height)?;
+  } else if let Some(msg) = message {
+    // el cursor queda escondido para que no aparezca encima del recuadro
+    draw_popup(&message_popup(msg), layout.width, layout.height)?;
   } else {
     if place_cursor(&mut out, &layout, ui_lines, cursor, scroll_x, scroll_y, terminal, terminal_focus)? {
       queue!(out, Show)?;
@@ -350,21 +355,13 @@ fn draw_status(
   scroll_x: usize,
   scroll_y: usize,
   file_label: &str,
-  message: Option<&str>,
 ) -> DrawResult {
-  // si hay un mensaje (error o aviso) se muestra en lugar del status normal, en otro color
-  let (status, bg) = match message {
-    Some(msg) => (format!(" {}", msg), Color::Yellow),
-    None => (
-      format!(
-        " Linea {} | Columna {} | Scroll X:{} Y:{} | {}",
-        cursor.y + 1, cursor.x + 1, scroll_x, scroll_y, file_label
-      ),
-      Color::Red,
-    ),
-  };
+  let status = format!(
+    " Linea {} | Columna {} | Scroll X:{} Y:{} | {}",
+    cursor.y + 1, cursor.x + 1, scroll_x, scroll_y, file_label
+  );
   let status_y = layout.height.saturating_sub(1) as u16;
-  queue!(out, MoveTo(0, status_y), SetForegroundColor(Color::Black), SetBackgroundColor(bg))?;
+  queue!(out, MoveTo(0, status_y), SetForegroundColor(Color::Black), SetBackgroundColor(Color::Red))?;
   // fit_width: si el path es largo se corta en vez de pasarse de línea
   write!(out, "{}", fit_width(&status, layout.width))?;
   queue!(out, ResetColor)?;
