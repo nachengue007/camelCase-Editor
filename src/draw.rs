@@ -95,7 +95,6 @@ pub fn draw(
   scroll_y: usize,
   ui_lines: usize,
   popup: &Option<PopupMode>,
-  popup_input: &str,
   file_label: &str,
   terminal: &Option<TerminalPane>,
   terminal_focus: bool,
@@ -134,7 +133,7 @@ pub fn draw(
 
   // El popup va último para que quede por encima de lo que se haya redibujado
   if let Some(mode) = popup {
-    let popup_data = mode.to_popup(popup_input);
+    let popup_data = mode.to_popup();
     draw_popup(&popup_data, layout.width, layout.height)?;
   } else {
     place_cursor(&mut out, &layout, ui_lines, cursor, scroll_x, scroll_y, terminal, terminal_focus)?;

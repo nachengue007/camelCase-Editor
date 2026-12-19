@@ -1,27 +1,62 @@
 use std::io::stdout;
 
+use crate::picker::{ Picker, Row, VISIBLE };
 use crate::utils::{ fit_width, tail_fit };
 use crossterm::{cursor::MoveTo, queue, style::{Color, ResetColor, SetForegroundColor, SetBackgroundColor}};
+
+/// Cómo se dibuja una línea del popup
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum LineStyle {
+  Normal,
+  /// Texto secundario (gris)
+  Dim,
+  /// Carpetas (otro color que los archivos)
+  Folder,
+  /// Campo de texto: "> texto" con cursor al final
+  Input,
+  /// Línea horizontal
+  Separator,
+  /// Aviso (amarillo)
+  Warn,
+}
+
+#[derive(Clone)]
+pub struct PopupLine {
+  pub text: String,
+  pub style: LineStyle,
+}
+
+impl PopupLine {
+  fn new(text: impl Into<String>, style: LineStyle) -> Self {
+    PopupLine { text: text.into(), style }
+  }
+}
 
 #[derive(Clone)]
 pub struct Popup {
   pub title: String,
-  pub lines: Vec<String>,
+  pub lines: Vec<PopupLine>,
   pub footer: String,
   pub width: usize,
   pub height: usize,
   pub selected_line: Option<usize>,
-  #[allow(dead_code)]
-  pub scroll: usize,
 }
 
 #[derive(Clone)]
 pub enum PopupMode {
-  /// `dir`: carpeta que se está mostrando
-  Save { selected: Option<usize>, entries: Vec<String>, scroll_y: usize, dir: String },
-  Open { selected: usize, entries: Vec<String>, scroll_y: usize, dir: String },
+  /// `confirm`: ruta de un archivo que ya existe, esperando "¿reemplazar?"
+  Save { picker: Picker, confirm: Option<String> },
+  Open { picker: Picker },
   Help,
 }
+
+/// Tamaño de los popups de guardar/abrir. Es fijo para que al cambiar de carpeta
+/// o mostrar la confirmación el recuadro no cambie y no queden restos dibujados.
+const PICKER_WIDTH: usize = 64;
+/// carpeta + campo + separador + filas + línea de estado, y 5 de marco/título/pie
+const PICKER_HEIGHT: usize = 3 + VISIBLE + 1 + 5;
+/// ancho útil para texto (marco y un espacio de cada lado)
+const PICKER_TEXT: usize = PICKER_WIDTH - 4;
 
 impl Popup {
   pub fn help() -> Self {
@@ -42,167 +77,239 @@ impl Popup {
       "Ctrl + Inicio/Home -> Mover al principio del documento",
       "Ctrl + Fin/End -> Mover al final del documento",
       "Esc -> Cerrar ayuda",
-    ]
-    .into_iter()
-    .map(String::from)
-    .collect::<Vec<_>>();
+    ];
 
-    let box_width: usize = 64;
-    let box_height: usize = help_lines.len() + 6;
-
+    let box_height = help_lines.len() + 6;
     Popup {
       title: "Atajos del teclado".to_string(),
-      lines: help_lines,
+      lines: help_lines.into_iter().map(|l| PopupLine::new(l, LineStyle::Normal)).collect(),
       footer: "Creado por Ignacio Fonseca".to_string(),
-      width: box_width,
+      width: 64,
       height: box_height,
       selected_line: None,
-      scroll: 0,
     }
+  }
+}
+
+/// Selector de archivos: carpeta, campo de texto, lista filtrada y línea de estado
+fn picker_popup(title: &str, picker: &Picker, saving: bool) -> Popup {
+  let mut lines = vec![
+    PopupLine::new(tail_fit(&picker.dir, PICKER_TEXT), LineStyle::Dim),
+    PopupLine::new(picker.query.clone(), LineStyle::Input),
+    PopupLine::new("", LineStyle::Separator),
+  ];
+  let header = lines.len();
+
+  let rows = picker.rows();
+  let scroll = picker.scroll();
+  for row in rows.iter().skip(scroll).take(VISIBLE) {
+    lines.push(match row {
+      Row::New(name) => PopupLine::new(format!("+ nuevo archivo: {}", name), LineStyle::Normal),
+      Row::Parent => PopupLine::new("▸ ..  (carpeta de arriba)", LineStyle::Folder),
+      Row::Folder(name) => PopupLine::new(format!("▸ {}", name), LineStyle::Folder),
+      Row::File(name) => PopupLine::new(format!("  {}", name), LineStyle::Normal),
+    });
+  }
+  // relleno para que la línea de estado quede siempre en el mismo lugar
+  while lines.len() < header + VISIBLE {
+    lines.push(PopupLine::new("", LineStyle::Normal));
+  }
+
+  let status = if picker.match_count() == 0 && !picker.query.is_empty() {
+    if saving { "ningún archivo se llama así: se crea uno nuevo".to_string() }
+    else { "ningún archivo coincide con lo escrito".to_string() }
+  } else if rows.len() > VISIBLE {
+    let arrows = match (scroll > 0, scroll + VISIBLE < rows.len()) {
+      (true, true) => "↑↓",
+      (true, false) => "↑",
+      _ => "↓",
+    };
+    format!("{}-{} de {}  {}", scroll + 1, (scroll + VISIBLE).min(rows.len()), rows.len(), arrows)
+  } else {
+    String::new()
+  };
+  lines.push(PopupLine::new(status, LineStyle::Dim));
+
+  Popup {
+    title: title.to_string(),
+    lines,
+    footer: format!("{} · Tab completar · Ctrl+↑ subir · Esc salir", picker.enter_hint()),
+    width: PICKER_WIDTH,
+    height: PICKER_HEIGHT,
+    selected_line: picker.selected_row().map(|r| r - scroll + header),
+  }
+}
+
+/// "¿Reemplazar?" con el mismo tamaño que el selector
+fn confirm_popup(path: &str) -> Popup {
+  let name = std::path::Path::new(path)
+    .file_name()
+    .map(|n| n.to_string_lossy().to_string())
+    .unwrap_or_else(|| path.to_string());
+  Popup {
+    title: "Guardar archivo".to_string(),
+    lines: vec![
+      PopupLine::new("", LineStyle::Normal),
+      PopupLine::new("", LineStyle::Normal),
+      PopupLine::new(format!("\"{}\" ya existe.", name), LineStyle::Warn),
+      PopupLine::new("¿Querés reemplazarlo?", LineStyle::Normal),
+      PopupLine::new("", LineStyle::Normal),
+      PopupLine::new(tail_fit(path, PICKER_TEXT), LineStyle::Dim),
+    ],
+    footer: "Enter reemplazar · Esc volver".to_string(),
+    width: PICKER_WIDTH,
+    height: PICKER_HEIGHT,
+    selected_line: None,
   }
 }
 
 impl PopupMode {
-  pub fn to_popup(&self, input: &str) -> Popup {
+  pub fn to_popup(&self) -> Popup {
     match self {
-      PopupMode::Save { selected, entries, scroll_y, dir } => {
-          // tail_fit: si no entra se muestra el final, que es lo que se está escribiendo
-          let mut lines = vec![format!("Guardar como: {}", tail_fit(input, 32))];
-          lines.push(format!("Directorio: {}", tail_fit(dir, 34)));
-
-          let max_visible = 5;
-          let visible_entries = entries.iter()
-              .skip(*scroll_y)
-              .take(max_visible)
-              .cloned();
-
-          lines.extend(visible_entries);
-
-          // None => fila "Guardar como:" (indice 0), Some(i) => entrada i (+2 por cabeceras)
-          let selected_line = match selected {
-              None => Some(0),
-              Some(i) => Some(i.saturating_sub(*scroll_y) + 2),
-          };
-
-          Popup {
-              title: "Guardar archivo".to_string(),
-              lines,
-              footer: "Enter = Confirmar   Esc = Cancelar".to_string(),
-              width: 50,
-              height: 12,
-              selected_line,
-              scroll: *scroll_y,
-          }
-      }
-
-      PopupMode::Open { selected, entries, scroll_y, dir } => {
-          let mut lines = vec![format!("Directorio: {}", tail_fit(dir, 34))];
-          
-          let max_visible = 6;
-          let visible_entries = entries.iter()
-              .skip(*scroll_y)
-              .take(max_visible)
-              .cloned();
-
-          lines.extend(visible_entries);
-
-          Popup {
-              title: "Abrir archivo".to_string(),
-              lines,
-              footer: format!("{} de {} - Esc = Salir", *selected + 1, entries.len()),
-              width: 50,
-              height: 12,
-              selected_line: Some(selected.saturating_sub(*scroll_y) + 1),
-              scroll: *scroll_y,
-          }
-      }
-
-      PopupMode::Help => {
-          let mut p = Popup::help();
-          p.selected_line = None;
-          p
-      }
+      PopupMode::Save { confirm: Some(path), .. } => confirm_popup(path),
+      PopupMode::Save { picker, confirm: None } => picker_popup("Guardar archivo", picker, true),
+      PopupMode::Open { picker } => picker_popup("Abrir archivo", picker, false),
+      PopupMode::Help => Popup::help(),
     }
   }
 }
 
+/// Texto centrado dentro de `width` columnas (cuenta caracteres, no bytes)
+fn centered_x(start_x: usize, width: usize, text: &str) -> usize {
+  start_x + width.saturating_sub(text.chars().count()) / 2
+}
 
 pub fn draw_popup(
   popup: &Popup,
   term_width: usize,
   term_height: usize,
 ) -> std::io::Result<()> {
-  let start_x = (term_width.saturating_sub(popup.width)) / 2;
-  let start_y = (term_height.saturating_sub(popup.height)) / 2;
-
-  let inner_width = popup.width - 2;
-
-  // fondo + laterales
-  for y in 0..popup.height {
-    queue!(
-      stdout(),
-      MoveTo(start_x as u16, (start_y + y) as u16),
-      SetForegroundColor(Color::DarkRed)
-    )?;
-    print!("|");
-    queue!(stdout(), ResetColor)?;
-    print!("{}", " ".repeat(inner_width));
-    queue!(stdout(), SetForegroundColor(Color::DarkRed))?;
-    print!("|");
-    queue!(stdout(), ResetColor)?;
+  // si la ventana es más chica que el popup, se achica (y se cortan las últimas líneas)
+  let width = popup.width.min(term_width);
+  let height = popup.height.min(term_height);
+  if width < 8 || height < 6 {
+    return Ok(());
   }
 
-  // borde superior
-  queue!(
-    stdout(),
-    MoveTo(start_x as u16, start_y as u16),
-    SetForegroundColor(Color::DarkRed)
-  )?;
+  let start_x = (term_width - width) / 2;
+  let start_y = (term_height - height) / 2;
+  let inner_width = width - 2;
+  let text_width = inner_width - 2;
+  let mut out = stdout();
+
+  // marco y fondo
+  queue!(out, SetForegroundColor(Color::DarkRed), MoveTo(start_x as u16, start_y as u16))?;
   print!("┌{}┐", "─".repeat(inner_width));
-
-  // borde inferior
-  queue!(
-    stdout(),
-    MoveTo(start_x as u16, (start_y + popup.height - 1) as u16)
-  )?;
+  for y in 1..height - 1 {
+    queue!(out, MoveTo(start_x as u16, (start_y + y) as u16), SetForegroundColor(Color::DarkRed))?;
+    print!("│");
+    queue!(out, ResetColor)?;
+    print!("{}", " ".repeat(inner_width));
+    queue!(out, SetForegroundColor(Color::DarkRed))?;
+    print!("│");
+  }
+  queue!(out, MoveTo(start_x as u16, (start_y + height - 1) as u16))?;
   print!("└{}┘", "─".repeat(inner_width));
-  queue!(stdout(), ResetColor)?;
+  queue!(out, ResetColor)?;
 
-  // === TÍTULO (centrado) ===
-  let title_x = start_x + 1 + (inner_width.saturating_sub(popup.title.len())) / 2;
-  queue!(
-    stdout(),
-    MoveTo(title_x as u16, (start_y + 1) as u16)
-  )?;
-  print!("{}", popup.title);
+  // título
+  let title = fit_width(&popup.title, text_width);
+  let title = title.trim_end();
+  queue!(out, MoveTo(centered_x(start_x + 1, inner_width, title) as u16, (start_y + 1) as u16))?;
+  print!("{}", title);
 
-  // === LÍNEAS ===
-  let content_start_y = start_y + 3; // título + espacio
+  // líneas (sin pisar el pie)
+  let content_y = start_y + 3;
+  let footer_y = start_y + height - 2;
   for (i, line) in popup.lines.iter().enumerate() {
-    queue!(
-      stdout(),
-      MoveTo((start_x + 2) as u16, (content_start_y + i) as u16)
-    )?;
-    
-    // fit_width: los nombres largos se cortan en vez de salirse del recuadro
-    let line = fit_width(line, inner_width.saturating_sub(2));
-    if Some(i) == popup.selected_line {
-        queue!(stdout(), SetForegroundColor(Color::Black), SetBackgroundColor(Color::White))?;
-        print!("{}", line);
-        queue!(stdout(), ResetColor)?;
-    } else {
-        print!("{}", line);
+    let y = content_y + i;
+    if y >= footer_y {
+      break;
     }
+    queue!(out, MoveTo((start_x + 2) as u16, y as u16))?;
+    draw_line(line, text_width, popup.selected_line == Some(i))?;
   }
 
-  // === FOOTER (centrado) ===
-  let footer_y = start_y + popup.height - 2;
-  let footer_x = start_x + 1 + (inner_width.saturating_sub(popup.footer.len())) / 2;
-  queue!(
-    stdout(),
-    MoveTo(footer_x as u16, footer_y as u16)
-  )?;
-  print!("{}", popup.footer);
+  // pie
+  let footer = fit_width(&popup.footer, text_width);
+  let footer = footer.trim_end();
+  queue!(out, MoveTo(centered_x(start_x + 1, inner_width, footer) as u16, footer_y as u16), SetForegroundColor(Color::DarkGrey))?;
+  print!("{}", footer);
+  queue!(out, ResetColor)?;
 
   Ok(())
+}
+
+fn draw_line(line: &PopupLine, width: usize, selected: bool) -> std::io::Result<()> {
+  let mut out = stdout();
+  match line.style {
+    LineStyle::Separator => {
+      queue!(out, SetForegroundColor(Color::DarkGrey))?;
+      print!("{}", "─".repeat(width));
+    }
+    LineStyle::Input => {
+      // si no entra se muestra el final, que es lo que se está escribiendo
+      let text = tail_fit(&line.text, width.saturating_sub(3));
+      queue!(out, SetForegroundColor(Color::DarkRed))?;
+      print!("> ");
+      queue!(out, ResetColor)?;
+      print!("{}", text);
+      // cursor de mentira: el de la consola está escondido mientras hay un popup
+      queue!(out, SetBackgroundColor(Color::White))?;
+      print!(" ");
+    }
+    style => {
+      let text = fit_width(&line.text, width);
+      if selected {
+        queue!(out, SetForegroundColor(Color::Black), SetBackgroundColor(Color::White))?;
+      } else {
+        match style {
+          LineStyle::Dim => queue!(out, SetForegroundColor(Color::DarkGrey))?,
+          LineStyle::Folder => queue!(out, SetForegroundColor(Color::Cyan))?,
+          LineStyle::Warn => queue!(out, SetForegroundColor(Color::Yellow))?,
+          _ => {}
+        }
+      }
+      print!("{}", text);
+    }
+  }
+  queue!(out, ResetColor)?;
+  Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn entries() -> Vec<String> {
+    ["..", "src/", "notas.txt"].iter().map(|s| s.to_string()).collect()
+  }
+
+  #[test]
+  fn el_selector_tiene_siempre_el_mismo_alto() {
+    let pocos = PopupMode::Open { picker: Picker::new("/x", entries(), "", false) }.to_popup();
+    let muchos: Vec<String> = (0..40).map(|i| format!("f{}.txt", i)).collect();
+    let muchos = PopupMode::Open { picker: Picker::new("/x", muchos, "", false) }.to_popup();
+    assert_eq!(pocos.lines.len(), muchos.lines.len());
+    // todas las líneas entran entre el título y el pie
+    assert!(pocos.lines.len() <= pocos.height - 5);
+    assert!(muchos.lines.last().unwrap().text.starts_with("1-10 de 40"));
+  }
+
+  #[test]
+  fn la_seleccion_apunta_a_la_fila_correcta() {
+    let p = PopupMode::Save { picker: Picker::new("/x", entries(), "notas.txt", true), confirm: None }.to_popup();
+    let sel = p.selected_line.unwrap();
+    assert_eq!(p.lines[sel].text, "  notas.txt");
+    assert!(p.footer.starts_with("Enter reemplazar"));
+  }
+
+  #[test]
+  fn la_confirmacion_tiene_el_mismo_tamano() {
+    let picker = Picker::new("/x", entries(), "", true);
+    let normal = PopupMode::Save { picker: picker.clone(), confirm: None }.to_popup();
+    let confirm = PopupMode::Save { picker, confirm: Some("/x/notas.txt".into()) }.to_popup();
+    assert_eq!((normal.width, normal.height), (confirm.width, confirm.height));
+    assert!(confirm.lines.iter().any(|l| l.text.contains("\"notas.txt\" ya existe")));
+  }
 }

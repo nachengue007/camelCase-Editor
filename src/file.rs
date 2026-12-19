@@ -35,6 +35,10 @@ pub fn list_directory(path: &str) -> io::Result<Vec<String>> {
         }
     }
 
+    // ".." primero, después carpetas y después archivos, cada grupo en orden alfabético
+    // (read_dir no garantiza ningún orden)
+    entries[1..].sort_by_key(|e| (!e.ends_with('/'), e.to_lowercase()));
+
     Ok(entries)
 }
 
@@ -100,6 +104,19 @@ mod tests {
     assert!(entries.contains(&"sub/".to_string()));
     assert!(entries.contains(&"f.txt".to_string()));
     assert_eq!(entries.len(), 3);
+    fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[test]
+  fn list_directory_ordena_carpetas_primero() {
+    let dir = temp_dir("ordenar");
+    fs::write(dir.join("b.txt"), "x").unwrap();
+    fs::write(dir.join("A.txt"), "x").unwrap();
+    fs::create_dir(dir.join("zeta")).unwrap();
+    fs::create_dir(dir.join("alfa")).unwrap();
+
+    let entries = list_directory(dir.to_str().unwrap()).unwrap();
+    assert_eq!(entries, ["..", "alfa/", "zeta/", "A.txt", "b.txt"]);
     fs::remove_dir_all(&dir).unwrap();
   }
 }

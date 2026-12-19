@@ -27,6 +27,9 @@ use std::path::Path;
 mod popup;
 use popup::PopupMode;
 
+mod picker;
+use picker::{ Picker, PickerEvent };
+
 mod terminal;
 use terminal::TerminalPane;
 
@@ -57,16 +60,16 @@ fn file_label(current_file: &Option<String>, dirty: bool, current_dir: &str) -> 
   }
 }
 
-/// Arma el popup de "Guardar archivo" para la carpeta `dir`. Devuelve también el texto
-/// inicial del input: el nombre del archivo actual, si ya tiene uno.
-fn save_popup(dir: &str, current_file: &Option<String>) -> std::io::Result<(PopupMode, String)> {
+/// Arma el popup de "Guardar archivo" para la carpeta `dir`, con el nombre del
+/// archivo actual ya escrito (si tiene uno).
+fn save_popup(dir: &str, current_file: &Option<String>) -> std::io::Result<PopupMode> {
   let entries = list_directory(dir)?;
   let name = current_file
     .as_deref()
     .and_then(|f| Path::new(f).file_name())
     .map(|n| n.to_string_lossy().to_string())
     .unwrap_or_default();
-  Ok((PopupMode::Save { selected: None, entries, scroll_y: 0, dir: dir.to_string() }, name))
+  Ok(PopupMode::Save { picker: Picker::new(dir, entries, &name, true), confirm: None })
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -107,7 +110,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   let mut lines: Vec<String> = vec![String::new()];
 
   let mut popup: Option<PopupMode> = None;
-  let mut popup_input: String = String::new();
 
   let mut cursor: CursorPos = CursorPos{ x: 0, y: 0 };
   let mut selection_start: Option<CursorPos> = None;
@@ -128,7 +130,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   // Acción peligrosa que se avisó y espera confirmación repitiendo la tecla ('q' u 'o')
   let mut pending_confirm: Option<char> = None;
 
-  draw(&lines, &cursor, selection_start, scroll_x, scroll_y, 2, &popup, &popup_input, &file_label(&current_file, dirty, &current_dir), &terminal, terminal_focus, message.as_deref(), Redraw::ALL)?;
+  draw(&lines, &cursor, selection_start, scroll_x, scroll_y, 2, &popup, &file_label(&current_file, dirty, &current_dir), &terminal, terminal_focus, message.as_deref(), Redraw::ALL)?;
 
   loop {
     // Con la terminal abierta se espera una tecla como máximo 16ms (~60 veces por segundo)
@@ -139,7 +141,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
       // si llego output nuevo, redibujar solo el panel de la terminal
       let had_output = terminal.as_mut().is_some_and(|term| term.poll());
       if had_output {
-        draw(&lines, &cursor, selection_start, scroll_x, scroll_y, 2, &popup, &popup_input, &file_label(&current_file, dirty, &current_dir), &terminal, terminal_focus, message.as_deref(), Redraw::TERMINAL)?;
+        draw(&lines, &cursor, selection_start, scroll_x, scroll_y, 2, &popup, &file_label(&current_file, dirty, &current_dir), &terminal, terminal_focus, message.as_deref(), Redraw::TERMINAL)?;
       }
       continue;
     }
@@ -148,7 +150,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // al redimensionar la ventana cambia todo el layout
     if let Event::Resize(_, _) = event {
-      draw(&lines, &cursor, selection_start, scroll_x, scroll_y, 2, &popup, &popup_input, &file_label(&current_file, dirty, &current_dir), &terminal, terminal_focus, message.as_deref(), Redraw::ALL)?;
+      draw(&lines, &cursor, selection_start, scroll_x, scroll_y, 2, &popup, &file_label(&current_file, dirty, &current_dir), &terminal, terminal_focus, message.as_deref(), Redraw::ALL)?;
       continue;
     }
 
@@ -162,245 +164,112 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
       // la confirmación vale solo si es la tecla inmediatamente siguiente al aviso
       let confirmed = pending_confirm.take();
 
-      if !popup.is_none() {
-        match key.code {
-          KeyCode::Esc => {
-            popup = None;
-            popup_input.clear();
-          }
-      
-          KeyCode::Enter => {
-            match popup {
-              Some(PopupMode::Save { selected, ref entries, .. }) => {
-                match selected {
-                  // "Guardar como:" está seleccionado: guardar con el nombre del input
-                  None => {
-                    if popup_input.trim().is_empty() {
-                      message = Some("Escribí un nombre para el archivo".to_string());
-                    } else {
-                      let save_path = Path::new(&current_dir).join(&popup_input).to_string_lossy().to_string();
-                      match save_file(&save_path, &lines) {
-                        Ok(()) => {
-                          message = Some(format!("Guardado en {}", save_path));
-                          current_file = Some(save_path);
-                          dirty = false;
-                          popup = None;
-                          popup_input.clear();
-                        }
-                        // si falla, el popup queda abierto para corregir el nombre o la carpeta
-                        Err(e) => message = Some(format!("Error al guardar -> {}", e)),
-                      }
-                    }
-                  }
-                  // Una entrada del directorio está seleccionada
-                  Some(selected) => {
-                    let entry = entries[selected].clone();
-                    let full_path = Path::new(&current_dir).join(&entry);
-                    let full_path_str = full_path.to_string_lossy().to_string();
+      if let Some(mode) = popup.as_mut() {
+        // Lo que toca el disco se decide adentro del match y se hace después,
+        // cuando ya no está prestado `popup`.
+        let mut close = false;
+        let mut change_dir: Option<String> = None;
+        let mut save_path: Option<String> = None;
+        let mut open_path: Option<String> = None;
 
-                    if full_path.is_dir() || entry.ends_with('/') || entry == ".." {
-                        let next_dir = if entry == ".." {
-                            let path = Path::new(&current_dir);
-                            if let Ok(abs_path) = std::fs::canonicalize(path) {
-                                strip_unc(abs_path.parent().unwrap_or(Path::new(".")).to_string_lossy().to_string())
-                            } else {
-                                path.parent().unwrap_or(Path::new(".")).to_string_lossy().to_string()
-                            }
-                        } else {
-                            full_path_str
-                        };
+        match mode {
+          PopupMode::Help => close = matches!(key.code, KeyCode::Esc | KeyCode::Enter),
 
-                        match list_directory(&next_dir) {
-                            Ok(new_entries) => {
-                                current_dir = next_dir;
-                                popup = Some(PopupMode::Save { selected: None, entries: new_entries, scroll_y: 0, dir: current_dir.clone() });
-                            }
-                            Err(e) => message = Some(format!("Error al enlistar -> {}", e)),
-                        }
-                    } else {
-                        // Seleccionó un archivo existente: poner su nombre en el input y subir a "Guardar como:"
-                        popup_input = entry.clone();
-                        if let Some(PopupMode::Save { selected, .. }) = &mut popup {
-                            *selected = None;
-                        }
-                    }
+          // "¿Reemplazar?": Enter guarda, Esc vuelve al selector
+          PopupMode::Save { confirm, .. } if confirm.is_some() => match key.code {
+            KeyCode::Enter => save_path = confirm.take(),
+            KeyCode::Esc => *confirm = None,
+            _ => {}
+          },
+
+          PopupMode::Save { picker, confirm } => {
+            if key.code == KeyCode::Esc {
+              close = true;
+            } else {
+              match picker.handle_key(key.code, key.modifiers) {
+                PickerEvent::Accept(path) => {
+                  // si ya existe (y no es el que se está editando) se pregunta antes de pisarlo
+                  if Path::new(&path).exists() && current_file.as_deref() != Some(path.as_str()) {
+                    *confirm = Some(path);
+                  } else {
+                    save_path = Some(path);
                   }
                 }
+                PickerEvent::ChangeDir(dir) => change_dir = Some(dir),
+                PickerEvent::Message(m) => message = Some(m.to_string()),
+                PickerEvent::None => {}
               }
-          
-              Some(PopupMode::Open { selected, ref entries, .. }) => {
-                let entry = entries[selected].clone();
-                let full_path = Path::new(&current_dir).join(&entry);
-                let full_path_str = full_path.to_string_lossy().to_string();
+            }
+          }
 
-                if full_path.is_dir() || entry.ends_with('/') || entry == ".." {
-                    let next_dir = if entry == ".." {
-                        let path = Path::new(&current_dir);
-                        if let Ok(abs_path) = std::fs::canonicalize(path) {
-                            strip_unc(abs_path.parent().unwrap_or(Path::new(".")).to_string_lossy().to_string())
-                        } else {
-                            path.parent().unwrap_or(Path::new(".")).to_string_lossy().to_string()
-                        }
-                    } else {
-                        full_path_str
-                    };
-
-                    match list_directory(&next_dir) {
-                        Ok(new_entries) => {
-                            current_dir = next_dir;
-                            popup = Some(PopupMode::Open { selected: 0, entries: new_entries, scroll_y: 0, dir: current_dir.clone() });
-                        }
-                        Err(e) => message = Some(format!("Error al enlistar -> {}", e)),
-                    }
-                } else {
-                    match open_file(&full_path_str) {
-                        Ok(new_lines) => {
-                          lines = new_lines;
-                          cursor = CursorPos { x: 0, y: 0 };
-                          scroll_x = 0;
-                          scroll_y = 0;
-                          selection_start = None;
-                          popup = None;
-                          popup_input.clear();
-                          if let Some(parent) = Path::new(&full_path_str).parent() {
-                              current_dir = parent.to_string_lossy().to_string();
-                          }
-                          current_file = Some(full_path_str);
-                          dirty = false;
-                        }
-                        Err(e) => message = Some(format!("Error al abrir -> {}", e)),
-                    }
-                }
+          PopupMode::Open { picker } => {
+            if key.code == KeyCode::Esc {
+              close = true;
+            } else {
+              match picker.handle_key(key.code, key.modifiers) {
+                PickerEvent::Accept(path) => open_path = Some(path),
+                PickerEvent::ChangeDir(dir) => change_dir = Some(dir),
+                PickerEvent::Message(m) => message = Some(m.to_string()),
+                PickerEvent::None => {}
               }
-          
-              Some(PopupMode::Help) => {
-                popup = None;
-                popup_input.clear();
-              }
-          
-              None => {}
             }
           }
-
-          KeyCode::Up => {
-            if let Some(mode) = &mut popup {
-                match mode {
-                    PopupMode::Save { selected, entries, scroll_y, .. } => {
-                        match *selected {
-                            // desde "Guardar como:" salta al último archivo
-                            None => {
-                                *selected = Some(entries.len().saturating_sub(1));
-                                let max_visible = 5;
-                                let idx = entries.len().saturating_sub(1);
-                                if idx >= *scroll_y + max_visible {
-                                    *scroll_y = idx + 1 - max_visible;
-                                }
-                            }
-                            // desde el primer archivo sube a "Guardar como:"
-                            Some(0) => { *selected = None; *scroll_y = 0; }
-                            Some(ref mut i) => {
-                                *i -= 1;
-                                //let max_visible = 5;
-                                if *i < *scroll_y {
-                                    *scroll_y = *i;
-                                }
-                            }
-                        }
-                    }
-                    PopupMode::Open { selected, entries, scroll_y, .. } => {
-                        if *selected > 0 {
-                            *selected -= 1;
-                        } else {
-                            *selected = entries.len().saturating_sub(1);
-                        }
-                        let max_visible = 6;
-                        if *selected < *scroll_y {
-                            *scroll_y = *selected;
-                        } else if *selected >= *scroll_y + max_visible {
-                            *scroll_y = *selected - (max_visible - 1);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-          }
-
-          KeyCode::Down => {
-            if let Some(mode) = &mut popup {
-                match mode {
-                    PopupMode::Save { selected, entries, scroll_y, .. } => {
-                        match *selected {
-                            // desde "Guardar como:" baja al primer archivo
-                            None => {
-                                if !entries.is_empty() {
-                                    *selected = Some(0);
-                                    *scroll_y = 0;
-                                }
-                            }
-                            // desde el último archivo vuelve a "Guardar como:"
-                            Some(ref mut i) if *i + 1 >= entries.len() => {
-                                *selected = None;
-                                *scroll_y = 0;
-                            }
-                            Some(ref mut i) => {
-                                *i += 1;
-                                let max_visible = 5;
-                                if *i >= *scroll_y + max_visible {
-                                    *scroll_y = *i + 1 - max_visible;
-                                }
-                            }
-                        }
-                    }
-                    PopupMode::Open { selected, entries, scroll_y, .. } => {
-                        if *selected + 1 < entries.len() {
-                            *selected += 1;
-                        } else {
-                            *selected = 0;
-                        }
-                        let max_visible = 6;
-                        if *selected < *scroll_y {
-                            *scroll_y = *selected;
-                        } else if *selected >= *scroll_y + max_visible {
-                            *scroll_y = *selected - (max_visible - 1);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-          }
-      
-          KeyCode::Backspace => {
-            popup_input.pop();
-          }
-      
-          KeyCode::Char(c) => {
-            // solo el popup de guardar tiene un campo de texto
-            if let Some(PopupMode::Save { .. }) = popup {
-              popup_input.push(c);
-            }
-          }
-      
-          _ => {}
         }
-      
+
+        if let Some(dir) = change_dir {
+          match list_directory(&dir) {
+            Ok(entries) => {
+              if let Some(PopupMode::Save { picker, .. } | PopupMode::Open { picker }) = popup.as_mut() {
+                picker.change_dir(&dir, entries);
+              }
+            }
+            Err(e) => message = Some(format!("No se pudo abrir la carpeta -> {}", e)),
+          }
+        }
+
+        if let Some(path) = save_path {
+          match save_file(&path, &lines) {
+            Ok(()) => {
+              message = Some(format!("Guardado en {}", path));
+              if let Some(parent) = Path::new(&path).parent() {
+                current_dir = parent.to_string_lossy().to_string();
+              }
+              current_file = Some(path);
+              dirty = false;
+              close = true;
+            }
+            // si falla, el popup queda abierto para elegir otro nombre o carpeta
+            Err(e) => message = Some(format!("Error al guardar -> {}", e)),
+          }
+        }
+
+        if let Some(path) = open_path {
+          match open_file(&path) {
+            Ok(new_lines) => {
+              lines = new_lines;
+              cursor = CursorPos { x: 0, y: 0 };
+              scroll_x = 0;
+              scroll_y = 0;
+              selection_start = None;
+              if let Some(parent) = Path::new(&path).parent() {
+                current_dir = parent.to_string_lossy().to_string();
+              }
+              current_file = Some(path);
+              dirty = false;
+              close = true;
+            }
+            Err(e) => message = Some(format!("Error al abrir -> {}", e)),
+          }
+        }
+
+        if close {
+          popup = None;
+        }
+
         // si el popup se cerró hay que redibujar todo lo que tapaba;
         // si sigue abierto alcanza con redibujar el popup
         let what = if popup.is_none() { Redraw::ALL } else { Redraw::POPUP };
-        draw(
-          &lines,
-          &cursor,
-          selection_start,
-          scroll_x,
-          scroll_y,
-          2,
-          &popup,
-          &popup_input,
-          &file_label(&current_file, dirty, &current_dir),
-          &terminal,
-          terminal_focus,
-          message.as_deref(),
-          what,
-        )?;
+        draw(&lines, &cursor, selection_start, scroll_x, scroll_y, 2, &popup, &file_label(&current_file, dirty, &current_dir), &terminal, terminal_focus, message.as_deref(), what)?;
         continue;
       }
 
@@ -456,7 +325,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
           /* && key.modifiers.contains(KeyModifiers::ALT) */ => {
             // show_help = !show_help;
             popup = Some(PopupMode::Help);
-            popup_input.clear();
             what = Redraw::POPUP;
           }
         
@@ -506,9 +374,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
           } else {
             match save_popup(&current_dir, &current_file) {
-              Ok((p, name)) => {
+              Ok(p) => {
                 popup = Some(p);
-                popup_input = name;
                 what = Redraw::POPUP;
               }
               Err(e) => message = Some(format!("Error al listar directorio -> {}", e)),
@@ -521,9 +388,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
           if key.modifiers.contains(KeyModifiers::CONTROL) =>
         {
           match save_popup(&current_dir, &current_file) {
-            Ok((p, name)) => {
+            Ok(p) => {
               popup = Some(p);
-              popup_input = name;
               what = Redraw::POPUP;
             }
             Err(e) => message = Some(format!("Error al listar directorio -> {}", e)),
@@ -539,8 +405,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
               match list_directory(&current_dir) {
                   Ok(entries) => {
-                      popup = Some(PopupMode::Open { selected: 0, entries, scroll_y: 0, dir: current_dir.clone() });
-                      popup_input.clear();
+                      popup = Some(PopupMode::Open { picker: Picker::new(&current_dir, entries, "", false) });
                       what = Redraw::POPUP;
                   }
                   Err(e) => message = Some(format!("Error al listar directorio -> {}", e)),
@@ -877,7 +742,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         what = what.merge(Redraw::STATUS);
       }
 
-      draw(&lines, &cursor, selection_start, scroll_x, scroll_y, 2, &popup, &popup_input, &file_label(&current_file, dirty, &current_dir), &terminal, terminal_focus, message.as_deref(), what)?;
+      draw(&lines, &cursor, selection_start, scroll_x, scroll_y, 2, &popup, &file_label(&current_file, dirty, &current_dir), &terminal, terminal_focus, message.as_deref(), what)?;
     }
   }
 
@@ -904,11 +769,10 @@ mod tests {
     let dir = dir.to_str().unwrap();
 
     let file = Some(Path::new(dir).join("notas.txt").to_string_lossy().to_string());
-    let (popup, name) = save_popup(dir, &file).unwrap();
-    assert_eq!(name, "notas.txt");
-    assert!(matches!(popup, PopupMode::Save { selected: None, .. }));
+    let Ok(PopupMode::Save { picker, confirm: None }) = save_popup(dir, &file) else { panic!() };
+    assert_eq!(picker.query, "notas.txt");
 
-    let (_, name) = save_popup(dir, &None).unwrap();
-    assert_eq!(name, "");
+    let Ok(PopupMode::Save { picker, .. }) = save_popup(dir, &None) else { panic!() };
+    assert_eq!(picker.query, "");
   }
 }
