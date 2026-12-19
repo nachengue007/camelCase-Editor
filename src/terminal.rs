@@ -54,10 +54,14 @@ fn strip_ansi(s: &str) -> String {
         }
         Some(']') => {
           chars.next();
-          // OSC: consume hasta BEL o ST
-          for ch in chars.by_ref() {
+          // OSC: consume hasta BEL o ST (ESC \ o 0x9C).
+          // Una '\' sola NO termina: el titulo suele ser una ruta como C:\Windows\...
+          while let Some(ch) = chars.next() {
             if ch == '\x07' || ch == '\u{9C}' { break; }
-            if ch == '\\' { break; }
+            if ch == '\x1b' && chars.peek() == Some(&'\\') {
+              chars.next();
+              break;
+            }
           }
         }
         Some('(') | Some(')') => { chars.next(); chars.next(); }
@@ -345,6 +349,15 @@ mod tests {
   #[test]
   fn quita_titulo_osc() {
     assert_eq!(strip_ansi("\x1b]0;titulo\x07texto"), "texto");
+  }
+
+  #[test]
+  fn titulo_osc_con_ruta_de_windows() {
+    // ConPTY manda el titulo de la ventana al arrancar: la '\' de la ruta no corta el OSC
+    let t = "\x1b]0;C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.EXE\x07PS C:\\>";
+    assert_eq!(strip_ansi(t), "PS C:\\>");
+    // terminado con ST (ESC \)
+    assert_eq!(strip_ansi("\x1b]0;C:\\x\x1b\\listo"), "listo");
   }
 
   #[test]

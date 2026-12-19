@@ -32,6 +32,20 @@ pub fn fit_width(s: &str, width: usize) -> String {
   out
 }
  
+/// Si el texto tiene más de `max` caracteres, deja solo el final con "…" adelante.
+/// Sirve para rutas largas, donde lo importante es la última parte.
+pub fn tail_fit(s: &str, max: usize) -> String {
+  let len = s.chars().count();
+  if len <= max {
+    return s.to_string();
+  }
+  if max == 0 {
+    return String::new();
+  }
+  let tail: String = s.chars().skip(len - (max - 1)).collect();
+  format!("…{}", tail)
+}
+
 // WINDOWS
 #[cfg(target_os = "windows")]
 pub fn set_windows_clipboard(text: String) {
@@ -114,6 +128,14 @@ mod tests {
     assert_eq!(fit_width("pwsh — C:\\", 6), "pwsh —");
     assert_eq!(fit_width("ñandú", 3), "ñan");
     assert_eq!(fit_width("ñandú", 7).chars().count(), 7);
+  }
+
+  #[test]
+  fn tail_fit_deja_el_final() {
+    assert_eq!(tail_fit("corto", 10), "corto");
+    assert_eq!(tail_fit("C:\\Users\\nacho\\proyecto", 10), "…\\proyecto");
+    assert_eq!(tail_fit("ñandú", 3), "…dú");
+    assert_eq!(tail_fit("abc", 0), "");
   }
 
   #[test]

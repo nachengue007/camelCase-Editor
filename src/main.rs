@@ -47,6 +47,28 @@ impl Drop for TerminalGuard {
   }
 }
 
+/// Texto de la barra de estado para el archivo: su ruta (o "[sin nombre]" y la carpeta
+/// actual si todavía no se guardó) y una marca si tiene cambios sin guardar.
+fn file_label(current_file: &Option<String>, dirty: bool, current_dir: &str) -> String {
+  let mark = if dirty { " [modificado]" } else { "" };
+  match current_file {
+    Some(file) => format!("{}{}", file, mark),
+    None => format!("[sin nombre]{} | {}", mark, current_dir),
+  }
+}
+
+/// Arma el popup de "Guardar archivo" para la carpeta `dir`. Devuelve también el texto
+/// inicial del input: el nombre del archivo actual, si ya tiene uno.
+fn save_popup(dir: &str, current_file: &Option<String>) -> std::io::Result<(PopupMode, String)> {
+  let entries = list_directory(dir)?;
+  let name = current_file
+    .as_deref()
+    .and_then(|f| Path::new(f).file_name())
+    .map(|n| n.to_string_lossy().to_string())
+    .unwrap_or_default();
+  Ok((PopupMode::Save { selected: None, entries, scroll_y: 0, dir: dir.to_string() }, name))
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
   // Argumento opcional: directorio de trabajo inicial
   // Uso: camelCaseEditor.exe [directorio]
@@ -61,7 +83,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|p| strip_unc(p.to_string_lossy().to_string()))
         .unwrap_or_else(|_| arg)  // Si falla (no existe), usar el arg tal cual
     })
-    .unwrap_or_else(|| ".".to_string());
+    // sin argumento: la carpeta actual, como ruta absoluta para mostrarla completa
+    .unwrap_or_else(|| {
+      std::env::current_dir()
+        .map(|p| strip_unc(p.to_string_lossy().to_string()))
+        .unwrap_or_else(|_| ".".to_string())
+    });
 
   // Si el programa entra en pánico, primero se restaura la consola y después se
   // imprime el mensaje del pánico; si no, el mensaje queda en la pantalla alternativa
@@ -94,7 +121,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   // Mensaje (error o aviso) que se muestra en la barra de estado hasta la próxima tecla
   let mut message: Option<String> = None;
 
-  draw(&lines, &cursor, selection_start, scroll_x, scroll_y, 2, &popup, &popup_input, &current_dir, &terminal, terminal_focus, message.as_deref(), Redraw::ALL)?;
+  // Archivo abierto (ruta completa); None si todavía no se guardó nunca
+  let mut current_file: Option<String> = None;
+  // true si hay cambios sin guardar
+  let mut dirty = false;
+  // Acción peligrosa que se avisó y espera confirmación repitiendo la tecla ('q' u 'o')
+  let mut pending_confirm: Option<char> = None;
+
+  draw(&lines, &cursor, selection_start, scroll_x, scroll_y, 2, &popup, &popup_input, &file_label(&current_file, dirty, &current_dir), &terminal, terminal_focus, message.as_deref(), Redraw::ALL)?;
 
   loop {
     // Con la terminal abierta se espera una tecla como máximo 16ms (~60 veces por segundo)
@@ -105,7 +139,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
       // si llego output nuevo, redibujar solo el panel de la terminal
       let had_output = terminal.as_mut().is_some_and(|term| term.poll());
       if had_output {
-        draw(&lines, &cursor, selection_start, scroll_x, scroll_y, 2, &popup, &popup_input, &current_dir, &terminal, terminal_focus, message.as_deref(), Redraw::TERMINAL)?;
+        draw(&lines, &cursor, selection_start, scroll_x, scroll_y, 2, &popup, &popup_input, &file_label(&current_file, dirty, &current_dir), &terminal, terminal_focus, message.as_deref(), Redraw::TERMINAL)?;
       }
       continue;
     }
@@ -114,7 +148,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // al redimensionar la ventana cambia todo el layout
     if let Event::Resize(_, _) = event {
-      draw(&lines, &cursor, selection_start, scroll_x, scroll_y, 2, &popup, &popup_input, &current_dir, &terminal, terminal_focus, message.as_deref(), Redraw::ALL)?;
+      draw(&lines, &cursor, selection_start, scroll_x, scroll_y, 2, &popup, &popup_input, &file_label(&current_file, dirty, &current_dir), &terminal, terminal_focus, message.as_deref(), Redraw::ALL)?;
       continue;
     }
 
@@ -125,6 +159,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
       // el mensaje de la barra de estado dura hasta la próxima tecla
       let had_message = message.take().is_some();
+      // la confirmación vale solo si es la tecla inmediatamente siguiente al aviso
+      let confirmed = pending_confirm.take();
 
       if !popup.is_none() {
         match key.code {
@@ -139,13 +175,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 match selected {
                   // "Guardar como:" está seleccionado: guardar con el nombre del input
                   None => {
-                    let save_path = Path::new(&current_dir).join(&popup_input).to_string_lossy().to_string();
-                    message = Some(match save_file(&save_path, &lines) {
-                        Ok(()) => format!("Guardado en {}", save_path),
-                        Err(e) => format!("Error al guardar -> {}", e),
-                    });
-                    popup = None;
-                    popup_input.clear();
+                    if popup_input.trim().is_empty() {
+                      message = Some("Escribí un nombre para el archivo".to_string());
+                    } else {
+                      let save_path = Path::new(&current_dir).join(&popup_input).to_string_lossy().to_string();
+                      match save_file(&save_path, &lines) {
+                        Ok(()) => {
+                          message = Some(format!("Guardado en {}", save_path));
+                          current_file = Some(save_path);
+                          dirty = false;
+                          popup = None;
+                          popup_input.clear();
+                        }
+                        // si falla, el popup queda abierto para corregir el nombre o la carpeta
+                        Err(e) => message = Some(format!("Error al guardar -> {}", e)),
+                      }
+                    }
                   }
                   // Una entrada del directorio está seleccionada
                   Some(selected) => {
@@ -168,7 +213,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         match list_directory(&next_dir) {
                             Ok(new_entries) => {
                                 current_dir = next_dir;
-                                popup = Some(PopupMode::Save { selected: None, entries: new_entries, scroll_y: 0 });
+                                popup = Some(PopupMode::Save { selected: None, entries: new_entries, scroll_y: 0, dir: current_dir.clone() });
                             }
                             Err(e) => message = Some(format!("Error al enlistar -> {}", e)),
                         }
@@ -203,7 +248,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     match list_directory(&next_dir) {
                         Ok(new_entries) => {
                             current_dir = next_dir;
-                            popup = Some(PopupMode::Open { selected: 0, entries: new_entries, scroll_y: 0 });
+                            popup = Some(PopupMode::Open { selected: 0, entries: new_entries, scroll_y: 0, dir: current_dir.clone() });
                         }
                         Err(e) => message = Some(format!("Error al enlistar -> {}", e)),
                     }
@@ -220,6 +265,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                           if let Some(parent) = Path::new(&full_path_str).parent() {
                               current_dir = parent.to_string_lossy().to_string();
                           }
+                          current_file = Some(full_path_str);
+                          dirty = false;
                         }
                         Err(e) => message = Some(format!("Error al abrir -> {}", e)),
                     }
@@ -238,7 +285,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
           KeyCode::Up => {
             if let Some(mode) = &mut popup {
                 match mode {
-                    PopupMode::Save { selected, entries, scroll_y } => {
+                    PopupMode::Save { selected, entries, scroll_y, .. } => {
                         match *selected {
                             // desde "Guardar como:" salta al último archivo
                             None => {
@@ -260,7 +307,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                         }
                     }
-                    PopupMode::Open { selected, entries, scroll_y } => {
+                    PopupMode::Open { selected, entries, scroll_y, .. } => {
                         if *selected > 0 {
                             *selected -= 1;
                         } else {
@@ -281,7 +328,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
           KeyCode::Down => {
             if let Some(mode) = &mut popup {
                 match mode {
-                    PopupMode::Save { selected, entries, scroll_y } => {
+                    PopupMode::Save { selected, entries, scroll_y, .. } => {
                         match *selected {
                             // desde "Guardar como:" baja al primer archivo
                             None => {
@@ -304,7 +351,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                         }
                     }
-                    PopupMode::Open { selected, entries, scroll_y } => {
+                    PopupMode::Open { selected, entries, scroll_y, .. } => {
                         if *selected + 1 < entries.len() {
                             *selected += 1;
                         } else {
@@ -327,7 +374,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
           }
       
           KeyCode::Char(c) => {
-            popup_input.push(c);
+            // solo el popup de guardar tiene un campo de texto
+            if let Some(PopupMode::Save { .. }) = popup {
+              popup_input.push(c);
+            }
           }
       
           _ => {}
@@ -345,7 +395,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
           2,
           &popup,
           &popup_input,
-          &current_dir,
+          &file_label(&current_file, dirty, &current_dir),
           &terminal,
           terminal_focus,
           message.as_deref(),
@@ -390,7 +440,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         KeyCode::Char('q') 
           if key.modifiers.contains(KeyModifiers::CONTROL)
           /* && key.modifiers.contains(KeyModifiers::ALT) */ => {
-          break;
+          if dirty && confirmed != Some('q') {
+            message = Some("Hay cambios sin guardar: Ctrl+Q otra vez para salir sin guardar, Ctrl+S para guardar".to_string());
+            pending_confirm = Some('q');
+          } else {
+            break;
+          }
         },
 
         // ayuda
@@ -419,6 +474,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(text) = get_selected_text(&lines, &cursor, &selection_start) {
               set_windows_clipboard(text);
               delete_selection(&mut lines, &mut cursor, &mut selection_start);
+              dirty = true;
             }
             what = Redraw::EDITOR;
         },
@@ -429,36 +485,64 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
           /* && key.modifiers.contains(KeyModifiers::ALT) */ => {
             if let Some(text) = get_windows_clipboard() {
               paste_text(&mut lines, &mut cursor, &mut selection_start, &text);
+              dirty = true;
             }
             what = Redraw::EDITOR;
         },
 
-        // mostrar guardado
+        // guardar: si el archivo ya tiene nombre se guarda directo; si no, pregunta el nombre
         KeyCode::Char('s')
-          if key.modifiers.contains(KeyModifiers::CONTROL)
-          /* && key.modifiers.contains(KeyModifiers::ALT) */ =>
+          if key.modifiers.contains(KeyModifiers::CONTROL) =>
         {
-          match list_directory(&current_dir) {
-              Ok(entries) => {
-                  popup = Some(PopupMode::Save { selected: None, entries, scroll_y: 0 });
-                  popup_input.clear();
-                  what = Redraw::POPUP;
+          if let Some(path) = current_file.clone() {
+            match save_file(&path, &lines) {
+              Ok(()) => {
+                dirty = false;
+                message = Some(format!("Guardado en {}", path));
+              }
+              Err(e) => message = Some(format!("Error al guardar -> {}", e)),
+            }
+          } else {
+            match save_popup(&current_dir, &current_file) {
+              Ok((p, name)) => {
+                popup = Some(p);
+                popup_input = name;
+                what = Redraw::POPUP;
               }
               Err(e) => message = Some(format!("Error al listar directorio -> {}", e)),
+            }
           }
         }
 
-        // abrir
+        // guardar como: siempre pregunta el nombre (con el actual ya escrito)
+        KeyCode::Char('g')
+          if key.modifiers.contains(KeyModifiers::CONTROL) =>
+        {
+          match save_popup(&current_dir, &current_file) {
+            Ok((p, name)) => {
+              popup = Some(p);
+              popup_input = name;
+              what = Redraw::POPUP;
+            }
+            Err(e) => message = Some(format!("Error al listar directorio -> {}", e)),
+          }
+        }
+
+        // abrir (si hay cambios sin guardar, pide confirmar repitiendo Ctrl+O)
         KeyCode::Char('o')
-          if key.modifiers.contains(KeyModifiers::CONTROL)
-          /* && key.modifiers.contains(KeyModifiers::ALT) */ => {
-            match list_directory(&current_dir) {
-                Ok(entries) => {
-                    popup = Some(PopupMode::Open { selected: 0, entries, scroll_y: 0 });
-                    popup_input.clear();
-                    what = Redraw::POPUP;
-                }
-                Err(e) => message = Some(format!("Error al listar directorio -> {}", e)),
+          if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            if dirty && confirmed != Some('o') {
+              message = Some("Hay cambios sin guardar: Ctrl+O otra vez para abrir otro archivo igual, Ctrl+S para guardar".to_string());
+              pending_confirm = Some('o');
+            } else {
+              match list_directory(&current_dir) {
+                  Ok(entries) => {
+                      popup = Some(PopupMode::Open { selected: 0, entries, scroll_y: 0, dir: current_dir.clone() });
+                      popup_input.clear();
+                      what = Redraw::POPUP;
+                  }
+                  Err(e) => message = Some(format!("Error al listar directorio -> {}", e)),
+              }
             }
         },
         
@@ -472,6 +556,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
               term.push_char(c);
             }
           } else {
+            dirty = true;
             if has_selection(&selection_start, &cursor) {
               delete_selection(&mut lines, &mut cursor, &mut selection_start);
             }
@@ -671,6 +756,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
               term.submit_input();
             }
           } else {
+            dirty = true;
             // detectar el indent actual (espacios/tabs al inicio de la línea)
             let current_indent: String = lines[cursor.y]
               .chars()
@@ -731,12 +817,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
           } else {
           if has_selection(&selection_start, &cursor) {
             delete_selection(&mut lines, &mut cursor, &mut selection_start);
+            dirty = true;
           } else if cursor.x > 0 {
             let byte_idx = char_to_byte_idx(&lines[cursor.y], cursor.x - 1);
 
             lines[cursor.y].remove(byte_idx);
             cursor.x -= 1;
+            dirty = true;
           } else if cursor.y > 0 {
+            dirty = true;
             let current = lines.remove(cursor.y);
             
             cursor.y -= 1;
@@ -786,10 +875,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         what = what.merge(Redraw::STATUS);
       }
 
-      draw(&lines, &cursor, selection_start, scroll_x, scroll_y, 2, &popup, &popup_input, &current_dir, &terminal, terminal_focus, message.as_deref(), what)?;
+      draw(&lines, &cursor, selection_start, scroll_x, scroll_y, 2, &popup, &popup_input, &file_label(&current_file, dirty, &current_dir), &terminal, terminal_focus, message.as_deref(), what)?;
     }
   }
 
   // _guard restaura la consola al salir de main()
   Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn file_label_con_y_sin_archivo() {
+    let f = Some("C:\\notas\\a.txt".to_string());
+    assert_eq!(file_label(&f, false, "C:\\x"), "C:\\notas\\a.txt");
+    assert_eq!(file_label(&f, true, "C:\\x"), "C:\\notas\\a.txt [modificado]");
+    assert_eq!(file_label(&None, false, "C:\\x"), "[sin nombre] | C:\\x");
+    assert_eq!(file_label(&None, true, "C:\\x"), "[sin nombre] [modificado] | C:\\x");
+  }
+
+  #[test]
+  fn save_popup_completa_el_nombre_actual() {
+    let dir = std::env::temp_dir();
+    let dir = dir.to_str().unwrap();
+
+    let file = Some(Path::new(dir).join("notas.txt").to_string_lossy().to_string());
+    let (popup, name) = save_popup(dir, &file).unwrap();
+    assert_eq!(name, "notas.txt");
+    assert!(matches!(popup, PopupMode::Save { selected: None, .. }));
+
+    let (_, name) = save_popup(dir, &None).unwrap();
+    assert_eq!(name, "");
+  }
 }

@@ -1,5 +1,6 @@
 use std::io::stdout;
 
+use crate::utils::{ fit_width, tail_fit };
 use crossterm::{cursor::MoveTo, queue, style::{Color, ResetColor, SetForegroundColor, SetBackgroundColor}};
 
 #[derive(Clone)]
@@ -16,8 +17,9 @@ pub struct Popup {
 
 #[derive(Clone)]
 pub enum PopupMode {
-  Save { selected: Option<usize>, entries: Vec<String>, scroll_y: usize },
-  Open { selected: usize, entries: Vec<String>, scroll_y: usize },
+  /// `dir`: carpeta que se está mostrando
+  Save { selected: Option<usize>, entries: Vec<String>, scroll_y: usize, dir: String },
+  Open { selected: usize, entries: Vec<String>, scroll_y: usize, dir: String },
   Help,
 }
 
@@ -28,7 +30,8 @@ impl Popup {
       "Ctrl + C -> Copiar",
       "Ctrl + X -> Cortar",
       "Ctrl + V -> Pegar",
-      "Ctrl + S -> Guardar archivo",
+      "Ctrl + S -> Guardar (pregunta el nombre si es nuevo)",
+      "Ctrl + G -> Guardar como",
       "Ctrl + O -> Abrir archivo",
       "Ctrl + 1 -> Foco al editor",
       "Ctrl + 2 -> Abrir/Foco al terminal",
@@ -62,9 +65,10 @@ impl Popup {
 impl PopupMode {
   pub fn to_popup(&self, input: &str) -> Popup {
     match self {
-      PopupMode::Save { selected, entries, scroll_y } => {
-          let mut lines = vec![format!("Guardar como: {}", input)];
-          lines.push(format!("Directorio: ."));
+      PopupMode::Save { selected, entries, scroll_y, dir } => {
+          // tail_fit: si no entra se muestra el final, que es lo que se está escribiendo
+          let mut lines = vec![format!("Guardar como: {}", tail_fit(input, 32))];
+          lines.push(format!("Directorio: {}", tail_fit(dir, 34)));
 
           let max_visible = 5;
           let visible_entries = entries.iter()
@@ -91,8 +95,8 @@ impl PopupMode {
           }
       }
 
-      PopupMode::Open { selected, entries, scroll_y } => {
-          let mut lines = vec![format!("Directorio: {}", input)];
+      PopupMode::Open { selected, entries, scroll_y, dir } => {
+          let mut lines = vec![format!("Directorio: {}", tail_fit(dir, 34))];
           
           let max_visible = 6;
           let visible_entries = entries.iter()
@@ -180,9 +184,11 @@ pub fn draw_popup(
       MoveTo((start_x + 2) as u16, (content_start_y + i) as u16)
     )?;
     
+    // fit_width: los nombres largos se cortan en vez de salirse del recuadro
+    let line = fit_width(line, inner_width.saturating_sub(2));
     if Some(i) == popup.selected_line {
         queue!(stdout(), SetForegroundColor(Color::Black), SetBackgroundColor(Color::White))?;
-        print!("{:<width$}", line, width = inner_width - 2);
+        print!("{}", line);
         queue!(stdout(), ResetColor)?;
     } else {
         print!("{}", line);

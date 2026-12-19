@@ -96,7 +96,7 @@ pub fn draw(
   ui_lines: usize,
   popup: &Option<PopupMode>,
   popup_input: &str,
-  path: &str,
+  file_label: &str,
   terminal: &Option<TerminalPane>,
   terminal_focus: bool,
   message: Option<&str>,
@@ -129,7 +129,7 @@ pub fn draw(
   }
 
   if what.full || what.status {
-    draw_status(&mut out, &layout, cursor, scroll_x, scroll_y, path, message)?;
+    draw_status(&mut out, &layout, cursor, scroll_x, scroll_y, file_label, message)?;
   }
 
   // El popup va último para que quede por encima de lo que se haya redibujado
@@ -284,7 +284,7 @@ fn draw_status(
   cursor: &CursorPos,
   scroll_x: usize,
   scroll_y: usize,
-  path: &str,
+  file_label: &str,
   message: Option<&str>,
 ) -> DrawResult {
   // si hay un mensaje (error o aviso) se muestra en lugar del status normal, en otro color
@@ -292,8 +292,8 @@ fn draw_status(
     Some(msg) => (format!(" {}", msg), Color::Yellow),
     None => (
       format!(
-        " Linea {} | Columna {} | Scroll X:{} Y:{} | Path {}",
-        cursor.y + 1, cursor.x + 1, scroll_x, scroll_y, path
+        " Linea {} | Columna {} | Scroll X:{} Y:{} | {}",
+        cursor.y + 1, cursor.x + 1, scroll_x, scroll_y, file_label
       ),
       Color::Red,
     ),
