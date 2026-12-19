@@ -8,6 +8,7 @@ use crate::CursorPos;
 use crate::PopupMode;
 use crate::popup::draw_popup;
 use crate::terminal::TerminalPane;
+use crate::utils::fit_width;
 
 pub fn draw(
   lines: &Vec<String>,
@@ -137,7 +138,7 @@ pub fn draw(
     execute!(stdout(), SetForegroundColor(Color::Black), SetBackgroundColor(Color::Red))?;
     let focus_marker = if terminal_focus { " [foco]" } else { "" };
     let header = format!(" {}{}  {}", term.shell, focus_marker, term.cwd);
-    print!("{:<width$}", header, width = panel_width);
+    print!("{}", fit_width(&header, panel_width));
     execute!(stdout(), ResetColor)?;
 
     // Output del terminal
@@ -148,15 +149,9 @@ pub fn draw(
 
       execute!(stdout(), MoveTo(term_panel_x as u16, draw_y as u16))?;
 
-      let content = if line_idx < term.lines.len() {
-        let l = &term.lines[line_idx];
-        if l.len() > panel_width {
-          l[..panel_width].to_string()
-        } else {
-          format!("{:<width$}", l, width = panel_width)
-        }
-      } else {
-        " ".repeat(panel_width)
+      let content = match term.lines.get(line_idx) {
+        Some(l) => fit_width(l, panel_width),
+        None => " ".repeat(panel_width),
       };
       print!("{}", content);
     }
@@ -165,7 +160,7 @@ pub fn draw(
     execute!(stdout(), MoveTo(term_panel_x as u16, input_area_y as u16))?;
     execute!(stdout(), SetForegroundColor(Color::Black), SetBackgroundColor(Color::DarkGrey))?;
     let input_display = format!("> {}", term.input);
-    print!("{:<width$}", input_display, width = panel_width);
+    print!("{}", fit_width(&input_display, panel_width));
     execute!(stdout(), ResetColor)?;
   }
 
@@ -196,7 +191,10 @@ pub fn draw(
       if let Some(term) = terminal {
         let input_area_y = term_height.saturating_sub(2) as u16;
         let panel_width  = term_width.saturating_sub(term_panel_x);
-        let cx = (term_panel_x + 2 + term.input.len()).min(term_panel_x + panel_width - 1) as u16;
+        // contar caracteres (no bytes) para que el cursor no se corra con 'ñ' o acentos
+        let input_chars = term.input.chars().count();
+        let cx = (term_panel_x + 2 + input_chars)
+          .min(term_panel_x + panel_width.saturating_sub(1)) as u16;
         execute!(stdout(), MoveTo(cx, input_area_y))?;
       }
     } else {

@@ -17,7 +17,7 @@ mod moves;
 use moves::{ move_word_left, move_word_right };
 
 mod utils;
-use utils::{ char_to_byte_idx, line_len_chars, set_windows_clipboard, get_windows_clipboard };
+use utils::{ char_to_byte_idx, line_len_chars, set_windows_clipboard, get_windows_clipboard, strip_unc };
 
 mod file;
 use file::{ save_file, open_file, list_directory };
@@ -28,11 +28,6 @@ use popup::PopupMode;
 
 mod terminal;
 use terminal::TerminalPane;
-
-/// En Windows, canonicalize() produce rutas \\?\C:\... que Node.js y otros programas rechazan.
-fn strip_unc(s: String) -> String {
-  if s.starts_with(r"\?") { s[4..].to_string() } else { s }
-}
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
   // Argumento opcional: directorio de trabajo inicial

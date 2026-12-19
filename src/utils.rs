@@ -8,6 +8,29 @@ pub fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
 pub fn line_len_chars(s: &str) -> usize {
   s.chars().count()
 }
+
+/// En Windows, canonicalize() produce rutas con el prefijo `\\?\` (ej. `\\?\C:\...`)
+/// que Node.js y otros programas rechazan. Lo quita para dejar una ruta normal.
+/// Las rutas de red `\\?\UNC\servidor\carpeta` vuelven a ser `\\servidor\carpeta`.
+pub fn strip_unc(s: String) -> String {
+  if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+    format!(r"\\{}", rest)
+  } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+    rest.to_string()
+  } else {
+    s
+  }
+}
+
+/// Ajusta un texto a exactamente `width` caracteres: lo corta si es más largo
+/// y lo rellena con espacios si es más corto. Cuenta caracteres, no bytes,
+/// así nunca corta a la mitad de una letra como 'ñ' o '—'.
+pub fn fit_width(s: &str, width: usize) -> String {
+  let mut out: String = s.chars().take(width).collect();
+  let len = out.chars().count();
+  out.extend(std::iter::repeat_n(' ', width - len));
+  out
+}
  
 // WINDOWS
 #[cfg(target_os = "windows")]
@@ -57,6 +80,40 @@ mod tests {
     assert_eq!(char_to_byte_idx("ñandú", 5), "ñandú".len());
     assert_eq!(char_to_byte_idx("ñandú", 99), "ñandú".len());
     assert_eq!(char_to_byte_idx("", 0), 0);
+  }
+
+  #[test]
+  fn strip_unc_quita_el_prefijo() {
+    assert_eq!(strip_unc(r"\\?\C:\Users\nacho".to_string()), r"C:\Users\nacho");
+  }
+
+  #[test]
+  fn strip_unc_rutas_de_red() {
+    assert_eq!(strip_unc(r"\\?\UNC\servidor\carpeta".to_string()), r"\\servidor\carpeta");
+  }
+
+  #[test]
+  fn strip_unc_deja_rutas_normales() {
+    assert_eq!(strip_unc(r"C:\Users".to_string()), r"C:\Users");
+    assert_eq!(strip_unc("/home/nacho".to_string()), "/home/nacho");
+    assert_eq!(strip_unc(r"\\servidor\carpeta".to_string()), r"\\servidor\carpeta");
+    assert_eq!(strip_unc(String::new()), "");
+  }
+
+  #[test]
+  fn fit_width_rellena_y_corta() {
+    assert_eq!(fit_width("ab", 4), "ab  ");
+    assert_eq!(fit_width("abcdef", 4), "abcd");
+    assert_eq!(fit_width("abc", 0), "");
+  }
+
+  #[test]
+  fn fit_width_no_corta_letras_multibyte() {
+    // antes esto entraba en pánico: el corte caía en medio de la 'ñ' o del '—'
+    assert_eq!(fit_width("añ", 2), "añ");
+    assert_eq!(fit_width("pwsh — C:\\", 6), "pwsh —");
+    assert_eq!(fit_width("ñandú", 3), "ñan");
+    assert_eq!(fit_width("ñandú", 7).chars().count(), 7);
   }
 
   #[test]

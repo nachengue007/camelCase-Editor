@@ -111,13 +111,9 @@ impl TerminalPane {
   pub fn new(start_dir: &str) -> std::io::Result<Self> {
     let shell = detect_shell();
 
-    // canonicalize() en Windows produce rutas \?\C:\... que Node.js rechaza.
+    // canonicalize() en Windows produce rutas \\?\C:\... que Node.js rechaza.
     // Stripear ese prefijo para que todos los programas reciban rutas normales.
-    let strip_unc = |s: String| -> String {
-      s.strip_prefix(r"\\?\")
-        .unwrap_or(&s)
-        .to_string()
-    };
+    use crate::utils::strip_unc;
 
     let cwd = if !start_dir.is_empty() && std::path::Path::new(start_dir).exists() {
       strip_unc(start_dir.to_string())
