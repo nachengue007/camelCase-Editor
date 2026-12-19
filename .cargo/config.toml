@@ -1,0 +1,5 @@
+# En Windows el runtime de C++ (vcruntime140.dll) va adentro del .exe,
+# así el programa anda en cualquier PC aunque no tenga instalado el
+# "Microsoft Visual C++ Redistributable".
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]

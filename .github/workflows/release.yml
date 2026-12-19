@@ -1,0 +1,133 @@
+# Publica una versión en la página de Releases de GitHub.
+#
+# Se dispara al subir un tag con la versión de Cargo.toml:
+#   git tag v1.0.0
+#   git push origin v1.0.0
+#
+# Genera:
+#   camelCaseEditor-<versión>-setup.exe     instalador de Windows (Inno Setup)
+#   camelCaseEditor-<versión>-windows.zip   Windows portable (solo el .exe)
+#   camelCaseEditor-<versión>-linux.tar.gz  Linux (programa compilado + install.sh)
+#
+# También se puede correr a mano desde la pestaña Actions ("Run workflow"):
+# arma los archivos y los deja para bajar en esa corrida, sin publicar nada.
+
+name: Release
+
+on:
+  push:
+    tags: [ "v*" ]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    name: Versión
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Leer la versión de Cargo.toml
+        id: version
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Versión: $version"
+      - name: Comprobar que el tag coincide con Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          if [ "${GITHUB_REF_NAME}" != "v${{ steps.version.outputs.version }}" ]; then
+            echo "::error::El tag ${GITHUB_REF_NAME} no coincide con la versión de Cargo.toml (v${{ steps.version.outputs.version }})"
+            exit 1
+          fi
+
+  windows:
+    name: Windows
+    needs: version
+    runs-on: windows-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Tests
+        run: cargo test --locked
+
+      - name: Compilar
+        run: cargo build --release --locked
+
+      - name: Instalador
+        shell: pwsh
+        run: |
+          choco install innosetup -y --no-progress
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=$env:VERSION" installer\camelCaseEditor.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Zip portable
+        shell: pwsh
+        run: |
+          $dir = "camelCaseEditor-$env:VERSION-windows"
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          Copy-Item target\release\camelCaseEditor.exe, README.md $dir
+          Copy-Item LICENSE "$dir\LICENSE.txt"
+          Compress-Archive -Path $dir -DestinationPath "dist\$dir.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/*
+
+  linux:
+    name: Linux
+    needs: version
+    # Ubuntu 22.04: compilar con un glibc más viejo hace que el programa
+    # ande en más distribuciones (las más nuevas lo corren igual)
+    runs-on: ubuntu-22.04
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Tests
+        run: cargo test --locked
+
+      - name: Compilar
+        run: cargo build --release --locked
+
+      - name: Empaquetar
+        run: |
+          dir="camelCaseEditor-$VERSION-linux"
+          mkdir -p "$dir/assets" dist
+          install -m755 target/release/camelCaseEditor "$dir/"
+          install -m755 install.sh "$dir/"
+          cp assets/icon.png assets/camelcase-editor.desktop "$dir/assets/"
+          cp README.md LICENSE "$dir/"
+          tar -czf "dist/$dir.tar.gz" "$dir"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: dist/*
+
+  publish:
+    name: Publicar en Releases
+    needs: [ windows, linux ]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          name: camelCase Editor ${{ github.ref_name }}
+          files: dist/*
+          generate_release_notes: true

@@ -1,2 +1,4 @@
 /target
 archivo.txt
+# instaladores y paquetes generados (installer/, Releases)
+/dist

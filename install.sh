@@ -2,6 +2,8 @@
 # Instala camelCase Editor en Linux para el usuario actual (no hace falta sudo):
 #   - el programa en ~/.local/bin
 #   - el icono y el acceso en el menú de aplicaciones
+# Sirve tanto en el código fuente (compila con cargo) como en el .tar.gz de
+# Releases (trae el programa ya compilado al lado de este script).
 # Uso:  ./install.sh            instalar
 #       ./install.sh --uninstall desinstalar
 set -e
@@ -23,11 +25,19 @@ if [ "$1" = "--uninstall" ]; then
   exit 0
 fi
 
-# siempre desde la carpeta del proyecto, aunque se llame desde otro lado
+# siempre desde la carpeta del script, aunque se llame desde otro lado
 cd "$(dirname "$0")"
 
-cargo build --release
-install -Dm755 target/release/camelCaseEditor "$BIN_DIR/camelCaseEditor"
+if [ -f camelCaseEditor ]; then
+  # descargado de Releases: ya viene compilado
+  BIN=camelCaseEditor
+else
+  # código fuente: compilar
+  cargo build --release
+  BIN=target/release/camelCaseEditor
+fi
+
+install -Dm755 "$BIN" "$BIN_DIR/camelCaseEditor"
 install -Dm644 assets/icon.png "$ICON_DIR/camelcase-editor.png"
 install -Dm644 assets/camelcase-editor.desktop "$APP_DIR/camelcase-editor.desktop"
 refrescar
