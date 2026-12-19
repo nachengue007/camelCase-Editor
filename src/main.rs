@@ -8,7 +8,7 @@ mod cursor;
 use cursor::CursorPos;
 
 mod draw;
-use draw::draw;
+use draw::{ draw, Redraw };
 
 mod selection;
 use selection::{ start_selection_if_needed, has_selection, delete_selection, get_selected_text, paste_text };
@@ -63,28 +63,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   let mut terminal: Option<TerminalPane> = None;
   let mut terminal_focus = false;
 
-  draw(&lines, &cursor, selection_start, scroll_x, scroll_y, 2, &popup, &popup_input, &current_dir, &terminal, terminal_focus)?;
+  draw(&lines, &cursor, selection_start, scroll_x, scroll_y, 2, &popup, &popup_input, &current_dir, &terminal, terminal_focus, Redraw::ALL)?;
 
   loop {
-    // poll con timeout de 50ms para detectar output nuevo del terminal
-    if !poll(Duration::from_millis(1))? {
-      // redibujar si llego algo nuevo
-      if terminal.is_some() {
-        let had_output = if let Some(ref mut term) = terminal {
-          let before = term.lines.len();
-          term.poll();
-          term.lines.len() != before  // redibujar si llegaron lineas nuevas
-        } else {
-          false
-        };
-        if had_output {
-          draw(&lines, &cursor, selection_start, scroll_x, scroll_y, 2, &popup, &popup_input, &current_dir, &terminal, terminal_focus)?;
-        }
+    // Con la terminal abierta se espera una tecla como máximo 16ms (~60 veces por segundo)
+    // para poder mostrar el output nuevo de la terminal mientras no se escribe nada.
+    // Sin terminal no hay nada que actualizar solo: se salta el poll y read() se queda
+    // bloqueado hasta que llegue un evento, sin gastar CPU.
+    if terminal.is_some() && !poll(Duration::from_millis(16))? {
+      // si llego output nuevo, redibujar solo el panel de la terminal
+      let had_output = terminal.as_mut().is_some_and(|term| term.poll());
+      if had_output {
+        draw(&lines, &cursor, selection_start, scroll_x, scroll_y, 2, &popup, &popup_input, &current_dir, &terminal, terminal_focus, Redraw::TERMINAL)?;
       }
       continue;
     }
 
-    if let Event::Key(key) = read()? {
+    let event = read()?;
+
+    // al redimensionar la ventana cambia todo el layout
+    if let Event::Resize(_, _) = event {
+      draw(&lines, &cursor, selection_start, scroll_x, scroll_y, 2, &popup, &popup_input, &current_dir, &terminal, terminal_focus, Redraw::ALL)?;
+      continue;
+    }
+
+    if let Event::Key(key) = event {
       if key.kind != KeyEventKind::Press {
         continue;
       }
@@ -295,6 +298,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
           _ => {}
         }
       
+        // si el popup se cerró hay que redibujar todo lo que tapaba;
+        // si sigue abierto alcanza con redibujar el popup
+        let what = if popup.is_none() { Redraw::ALL } else { Redraw::POPUP };
         draw(
           &lines,
           &cursor,
@@ -307,15 +313,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
           &current_dir,
           &terminal,
           terminal_focus,
+          what,
         )?;
         continue;
       }
+
+      // por defecto se redibuja la región que tiene el foco;
+      // las teclas que afectan a otra región lo cambian más abajo
+      let mut what = if terminal_focus { Redraw::TERMINAL } else { Redraw::EDITOR };
 
       match key.code {
         // foco al editor
         KeyCode::Char('1')
           if key.modifiers.contains(KeyModifiers::CONTROL) => {
             terminal_focus = false;
+            what = Redraw::TERMINAL; // el header de la terminal muestra [foco]
           },
 
         // toggle terminal / foco al terminal
@@ -334,6 +346,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
               terminal_focus = false;
               scroll_x = 0;
             }
+            // abrir/cerrar la terminal cambia el layout; el cambio de foco cambia el header
+            what = Redraw::ALL;
           },
 
         // salir
@@ -350,6 +364,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // show_help = !show_help;
             popup = Some(PopupMode::Help);
             popup_input.clear();
+            what = Redraw::POPUP;
           }
         
         // copiar
@@ -369,6 +384,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
               set_windows_clipboard(text);
               delete_selection(&mut lines, &mut cursor, &mut selection_start);
             }
+            what = Redraw::EDITOR;
         },
       
         // pegar
@@ -378,6 +394,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(text) = get_windows_clipboard() {
               paste_text(&mut lines, &mut cursor, &mut selection_start, &text);
             }
+            what = Redraw::EDITOR;
         },
 
         // mostrar guardado
@@ -389,6 +406,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
               Ok(entries) => {
                   popup = Some(PopupMode::Save { selected: None, entries, scroll_y: 0 });
                   popup_input.clear();
+                  what = Redraw::POPUP;
               }
               Err(e) => eprintln!("Error al listar directorio -> {}", e),
           }
@@ -402,6 +420,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Ok(entries) => {
                     popup = Some(PopupMode::Open { selected: 0, entries, scroll_y: 0 });
                     popup_input.clear();
+                    what = Redraw::POPUP;
                 }
                 Err(e) => eprintln!("Error al listar directorio -> {}", e),
             }
@@ -472,6 +491,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         // izquierda
         KeyCode::Left => {
+          what = Redraw::EDITOR;
           let selecting = key.modifiers.contains(KeyModifiers::SHIFT);
           
           if selecting {
@@ -496,6 +516,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         // derecha
         KeyCode::Right => {
+          what = Redraw::EDITOR;
           let selecting = key.modifiers.contains(KeyModifiers::SHIFT);
 
           if selecting {
@@ -569,6 +590,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         // inicio
         KeyCode::Home => {
+          what = Redraw::EDITOR;
           let selecting = key.modifiers.contains(KeyModifiers::SHIFT);
 
           if selecting {
@@ -586,6 +608,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         // final
         KeyCode::End => {
+          what = Redraw::EDITOR;
           let selecting = key.modifiers.contains(KeyModifiers::SHIFT);
 
           if selecting {
@@ -715,11 +738,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
       }
 
       // drena output pendiente del PTY
-      if let Some(ref mut term) = terminal {
-        term.poll();
+      if terminal.as_mut().is_some_and(|term| term.poll()) {
+        what = what.merge(Redraw::TERMINAL);
       }
 
-      draw(&lines, &cursor, selection_start, scroll_x, scroll_y, 2, &popup, &popup_input, &current_dir, &terminal, terminal_focus)?;
+      draw(&lines, &cursor, selection_start, scroll_x, scroll_y, 2, &popup, &popup_input, &current_dir, &terminal, terminal_focus, what)?;
     }
   }
 

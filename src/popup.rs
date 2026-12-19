@@ -1,6 +1,6 @@
 use std::io::stdout;
 
-use crossterm::{cursor::MoveTo, execute, style::{Color, ResetColor, SetForegroundColor, SetBackgroundColor}};
+use crossterm::{cursor::MoveTo, queue, style::{Color, ResetColor, SetForegroundColor, SetBackgroundColor}};
 
 #[derive(Clone)]
 pub struct Popup {
@@ -135,21 +135,21 @@ pub fn draw_popup(
 
   // fondo + laterales
   for y in 0..popup.height {
-    execute!(
+    queue!(
       stdout(),
       MoveTo(start_x as u16, (start_y + y) as u16),
       SetForegroundColor(Color::DarkRed)
     )?;
     print!("|");
-    execute!(stdout(), ResetColor)?;
+    queue!(stdout(), ResetColor)?;
     print!("{}", " ".repeat(inner_width));
-    execute!(stdout(), SetForegroundColor(Color::DarkRed))?;
+    queue!(stdout(), SetForegroundColor(Color::DarkRed))?;
     print!("|");
-    execute!(stdout(), ResetColor)?;
+    queue!(stdout(), ResetColor)?;
   }
 
   // borde superior
-  execute!(
+  queue!(
     stdout(),
     MoveTo(start_x as u16, start_y as u16),
     SetForegroundColor(Color::DarkRed)
@@ -157,16 +157,16 @@ pub fn draw_popup(
   print!("┌{}┐", "─".repeat(inner_width));
 
   // borde inferior
-  execute!(
+  queue!(
     stdout(),
     MoveTo(start_x as u16, (start_y + popup.height - 1) as u16)
   )?;
   print!("└{}┘", "─".repeat(inner_width));
-  execute!(stdout(), ResetColor)?;
+  queue!(stdout(), ResetColor)?;
 
   // === TÍTULO (centrado) ===
   let title_x = start_x + 1 + (inner_width.saturating_sub(popup.title.len())) / 2;
-  execute!(
+  queue!(
     stdout(),
     MoveTo(title_x as u16, (start_y + 1) as u16)
   )?;
@@ -175,15 +175,15 @@ pub fn draw_popup(
   // === LÍNEAS ===
   let content_start_y = start_y + 3; // título + espacio
   for (i, line) in popup.lines.iter().enumerate() {
-    execute!(
+    queue!(
       stdout(),
       MoveTo((start_x + 2) as u16, (content_start_y + i) as u16)
     )?;
     
     if Some(i) == popup.selected_line {
-        execute!(stdout(), SetForegroundColor(Color::Black), SetBackgroundColor(Color::White))?;
+        queue!(stdout(), SetForegroundColor(Color::Black), SetBackgroundColor(Color::White))?;
         print!("{:<width$}", line, width = inner_width - 2);
-        execute!(stdout(), ResetColor)?;
+        queue!(stdout(), ResetColor)?;
     } else {
         print!("{}", line);
     }
@@ -192,7 +192,7 @@ pub fn draw_popup(
   // === FOOTER (centrado) ===
   let footer_y = start_y + popup.height - 2;
   let footer_x = start_x + 1 + (inner_width.saturating_sub(popup.footer.len())) / 2;
-  execute!(
+  queue!(
     stdout(),
     MoveTo(footer_x as u16, footer_y as u16)
   )?;
