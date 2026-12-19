@@ -489,9 +489,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
           }
         },
 
+        // con el foco en la terminal, izquierda/derecha/inicio/fin no hacen nada:
+        // el input de la terminal no tiene cursor propio (siempre se escribe al final)
+        // y no deben mover el cursor del editor, que no tiene el foco
+        KeyCode::Left | KeyCode::Right | KeyCode::Home | KeyCode::End if terminal_focus => {
+          what = Redraw::default();
+        },
+
         // izquierda
         KeyCode::Left => {
-          what = Redraw::EDITOR;
           let selecting = key.modifiers.contains(KeyModifiers::SHIFT);
           
           if selecting {
@@ -516,7 +522,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         // derecha
         KeyCode::Right => {
-          what = Redraw::EDITOR;
           let selecting = key.modifiers.contains(KeyModifiers::SHIFT);
 
           if selecting {
@@ -590,7 +595,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         // inicio
         KeyCode::Home => {
-          what = Redraw::EDITOR;
           let selecting = key.modifiers.contains(KeyModifiers::SHIFT);
 
           if selecting {
@@ -608,7 +612,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         // final
         KeyCode::End => {
-          what = Redraw::EDITOR;
           let selecting = key.modifiers.contains(KeyModifiers::SHIFT);
 
           if selecting {
