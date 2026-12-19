@@ -1,7 +1,7 @@
 use std::io::{ stdout };
 use crossterm::execute;
 use crossterm::cursor::Show;
-use crossterm::event::{ Event, KeyCode, KeyEventKind, KeyModifiers, poll, read };
+use crossterm::event::{ Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, poll, read };
 use std::time::Duration;
 use crossterm::terminal::{ EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode, size };
 
@@ -9,7 +9,7 @@ mod cursor;
 use cursor::CursorPos;
 
 mod draw;
-use draw::{ draw, Redraw };
+use draw::{ draw, terminal_size, Redraw };
 
 mod selection;
 use selection::{ start_selection_if_needed, has_selection, delete_selection, get_selected_text, paste_text };
@@ -70,6 +70,22 @@ fn save_popup(dir: &str, current_file: &Option<String>) -> std::io::Result<Popup
     .map(|n| n.to_string_lossy().to_string())
     .unwrap_or_default();
   Ok(PopupMode::Save { picker: Picker::new(dir, entries, &name, true), confirm: None })
+}
+
+/// Atajos del editor que siguen funcionando con el foco en la terminal.
+/// El resto de las teclas (Ctrl+C incluido) van al programa que corre en la terminal.
+fn is_editor_shortcut(key: &KeyEvent) -> bool {
+  let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+  let alt = key.modifiers.contains(KeyModifiers::ALT);
+  // Ctrl+Alt es AltGr en Windows: es un caracter para escribir, no un atajo
+  if ctrl && alt {
+    return false;
+  }
+  match key.code {
+    KeyCode::Char('1') | KeyCode::Char('2') => ctrl || alt,
+    KeyCode::Char('q' | 's' | 'g' | 'o' | 'h') => ctrl,
+    _ => false,
+  }
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -150,6 +166,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // al redimensionar la ventana cambia todo el layout
     if let Event::Resize(_, _) = event {
+      // el PTY tiene que tener el mismo tamaño que el panel
+      if let Some(term) = terminal.as_mut() {
+        let (rows, cols) = terminal_size(2)?;
+        term.resize(rows, cols);
+      }
       draw(&lines, &cursor, selection_start, scroll_x, scroll_y, 2, &popup, &file_label(&current_file, dirty, &current_dir), &terminal, terminal_focus, message.as_deref(), Redraw::ALL)?;
       continue;
     }
@@ -278,6 +299,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
       let mut what = if terminal_focus { Redraw::TERMINAL } else { Redraw::EDITOR };
 
       match key.code {
+        // Con el foco en la terminal las teclas van al shell, salvo los atajos del editor.
+        // Ctrl+C interrumpe el programa que esté corriendo (en el editor sigue siendo copiar).
+        _ if terminal_focus && !is_editor_shortcut(&key) => {
+          if let Some(term) = terminal.as_mut() {
+            let page = term.rows().saturating_sub(1).max(1);
+            let ctrl_only = key.modifiers.contains(KeyModifiers::CONTROL)
+              && !key.modifiers.contains(KeyModifiers::ALT);
+            match key.code {
+              // RePág/AvPág miran lo que ya salió por arriba de la pantalla
+              KeyCode::PageUp => term.scroll_up(page),
+              KeyCode::PageDown => term.scroll_down(page),
+              // Ctrl+V pega en la terminal
+              KeyCode::Char('v') if ctrl_only => {
+                if let Some(text) = get_windows_clipboard() {
+                  term.paste(&text);
+                }
+              }
+              _ => term.send_key(key.code, key.modifiers),
+            }
+          }
+        }
+
         // foco al editor.
         // Alt+1 es la alternativa para Linux: la mayoria de las terminales
         // no mandan nada distinto para Ctrl+1 (llega como un '1' comun).
@@ -291,7 +334,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         KeyCode::Char('2')
           if key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
             if terminal.is_none() {
-              match TerminalPane::new(&current_dir) {
+              let (rows, cols) = terminal_size(2)?;
+              match TerminalPane::new(&current_dir, rows, cols) {
                 Ok(t) => { terminal = Some(t); terminal_focus = true; scroll_x = 0; }
                 Err(e) => message = Some(format!("Error al abrir terminal -> {}", e)),
               }
@@ -415,73 +459,58 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         
         // escribir
         KeyCode::Char(c) => {
-          // si el foco esta en la terminal
-          if terminal_focus {
-            if let Some(ref mut term) = terminal {
-              // push_char envía el carácter al PTY inmediatamente
-              // evitando el beep que ocurre cuando el PTY no recibe input
-              term.push_char(c);
+          dirty = true;
+          if has_selection(&selection_start, &cursor) {
+            delete_selection(&mut lines, &mut cursor, &mut selection_start);
+          }
+
+          // auto-cierre de pares
+          let closing = match c {
+            '{'  => Some(('{', '}', true)),   // true = insertar espacio entre medio
+            '['  => Some(('[', ']', false)),
+            '('  => Some(('(', ')', false)),
+            '\'' => Some(('\'', '\'', false)),
+            '"'  => Some(('"', '"', false)),
+            _    => None,
+          };
+
+          if let Some((open, close, with_space)) = closing {
+            let line_chars: Vec<char> = lines[cursor.y].chars().collect();
+            // para comillas: no auto-cerrar si el char siguiente ya es el cierre
+            // (evita doblar al escribir el cierre manualmente)
+            let next_is_close = cursor.x < line_chars.len() && line_chars[cursor.x] == close;
+            let is_quote = open == close; // ' o "
+
+            if is_quote && next_is_close {
+              // simplemente mover el cursor hacia adelante (saltar el cierre existente)
+              cursor.x += 1;
+            } else {
+              let byte_idx = char_to_byte_idx(&lines[cursor.y], cursor.x);
+              if with_space {
+                lines[cursor.y].insert_str(byte_idx, "{ }");
+                cursor.x += 2; // queda sobre el '}'
+              } else {
+                let pair = format!("{}{}", open, close);
+                lines[cursor.y].insert_str(byte_idx, &pair);
+                cursor.x += 1; // queda entre los dos chars
+              }
             }
           } else {
-            dirty = true;
-            if has_selection(&selection_start, &cursor) {
-              delete_selection(&mut lines, &mut cursor, &mut selection_start);
-            }
-  
-            // auto-cierre de pares
-            let closing = match c {
-              '{'  => Some(('{', '}', true)),   // true = insertar espacio entre medio
-              '['  => Some(('[', ']', false)),
-              '('  => Some(('(', ')', false)),
-              '\'' => Some(('\'', '\'', false)),
-              '"'  => Some(('"', '"', false)),
-              _    => None,
-            };
-  
-            if let Some((open, close, with_space)) = closing {
-              let line_chars: Vec<char> = lines[cursor.y].chars().collect();
-              // para comillas: no auto-cerrar si el char siguiente ya es el cierre
-              // (evita doblar al escribir el cierre manualmente)
-              let next_is_close = cursor.x < line_chars.len() && line_chars[cursor.x] == close;
-              let is_quote = open == close; // ' o "
-  
-              if is_quote && next_is_close {
-                // simplemente mover el cursor hacia adelante (saltar el cierre existente)
-                cursor.x += 1;
-              } else {
-                let byte_idx = char_to_byte_idx(&lines[cursor.y], cursor.x);
-                if with_space {
-                  lines[cursor.y].insert_str(byte_idx, "{ }");
-                  cursor.x += 2; // queda sobre el '}'
-                } else {
-                  let pair = format!("{}{}", open, close);
-                  lines[cursor.y].insert_str(byte_idx, &pair);
-                  cursor.x += 1; // queda entre los dos chars
-                }
-              }
+            // para ) ] }: si el siguiente char ya es ese cierre, solo saltar
+            let line_chars: Vec<char> = lines[cursor.y].chars().collect();
+            let skip_close = matches!(c, ')' | ']' | '}')
+              && cursor.x < line_chars.len()
+              && line_chars[cursor.x] == c;
+
+            if skip_close {
+              cursor.x += 1;
             } else {
-              // para ) ] }: si el siguiente char ya es ese cierre, solo saltar
-              let line_chars: Vec<char> = lines[cursor.y].chars().collect();
-              let skip_close = matches!(c, ')' | ']' | '}')
-                && cursor.x < line_chars.len()
-                && line_chars[cursor.x] == c;
-  
-              if skip_close {
-                cursor.x += 1;
-              } else {
-                let byte_idx = char_to_byte_idx(&lines[cursor.y], cursor.x);
-                lines[cursor.y].insert(byte_idx, c);
-                cursor.x += 1;
-              }
+              let byte_idx = char_to_byte_idx(&lines[cursor.y], cursor.x);
+              lines[cursor.y].insert(byte_idx, c);
+              cursor.x += 1;
             }
           }
-        },
-
-        // con el foco en la terminal, izquierda/derecha/inicio/fin no hacen nada:
-        // el input de la terminal no tiene cursor propio (siempre se escribe al final)
-        // y no deben mover el cursor del editor, que no tiene el foco
-        KeyCode::Left | KeyCode::Right | KeyCode::Home | KeyCode::End if terminal_focus => {
-          what = Redraw::default();
+        
         },
 
         // izquierda
@@ -533,52 +562,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         // subir
         KeyCode::Up => {
-          if terminal_focus {
-            if let Some(ref mut term) = terminal {
-              if key.modifiers.contains(KeyModifiers::SHIFT) {
-                term.scroll_up();
-              } else {
-                term.history_prev();
-              }
-            }
+          let selecting = key.modifiers.contains(KeyModifiers::SHIFT);
+          if selecting {
+            start_selection_if_needed(&mut selection_start, CursorPos { x: cursor.x, y: cursor.y });
           } else {
-            let selecting = key.modifiers.contains(KeyModifiers::SHIFT);
-            if selecting {
-              start_selection_if_needed(&mut selection_start, CursorPos { x: cursor.x, y: cursor.y });
-            } else {
-              selection_start = None;
-            }
-            if cursor.y > 0 {
-              cursor.y -= 1;
-              cursor.x = cursor.x.min(line_len_chars(&lines[cursor.y]));
-            }
+            selection_start = None;
           }
+          if cursor.y > 0 {
+            cursor.y -= 1;
+            cursor.x = cursor.x.min(line_len_chars(&lines[cursor.y]));
+          }
+        
         },
 
         // bajar
         KeyCode::Down => {
-          if terminal_focus {
-            if let Some(ref mut term) = terminal {
-              if key.modifiers.contains(KeyModifiers::SHIFT) {
-                let visible = (crossterm::terminal::size().map(|(_, h)| h as usize).unwrap_or(24))
-                  .saturating_sub(4);
-                term.scroll_down(visible);
-              } else {
-                term.history_next();
-              }
-            }
+          let selecting = key.modifiers.contains(KeyModifiers::SHIFT);
+          if selecting {
+            start_selection_if_needed(&mut selection_start, CursorPos { x: cursor.x, y: cursor.y });
           } else {
-            let selecting = key.modifiers.contains(KeyModifiers::SHIFT);
-            if selecting {
-              start_selection_if_needed(&mut selection_start, CursorPos { x: cursor.x, y: cursor.y });
-            } else {
-              selection_start = None;
-            }
-            if cursor.y + 1 < lines.len() {
-              cursor.y += 1;
-              cursor.x = cursor.x.min(line_len_chars(&lines[cursor.y]));
-            }
+            selection_start = None;
           }
+          if cursor.y + 1 < lines.len() {
+            cursor.y += 1;
+            cursor.x = cursor.x.min(line_len_chars(&lines[cursor.y]));
+          }
+        
         },
 
         // inicio
@@ -618,70 +627,60 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // enter
         KeyCode::Enter => {
           // ejecutar el comando en la terminal
-          if terminal_focus {
-            if let Some(ref mut term) = terminal {
-              term.submit_input();
-            }
+          dirty = true;
+          // detectar el indent actual (espacios/tabs al inicio de la línea)
+          let current_indent: String = lines[cursor.y]
+            .chars()
+            .take_while(|c| *c == ' ' || *c == '\t')
+            .collect();
+
+          let line_chars: Vec<char> = lines[cursor.y].chars().collect();
+
+          // caso 1: cursor justo antes de un cierre → dos saltos: indent + línea del cierre
+          let before_close_brace = cursor.x < line_chars.len()
+            && matches!(line_chars[cursor.x], '}' | ']' | ')' | '\'' | '"');
+ 
+          // caso 2: cursor justo después de una apertura, sin cierre inmediatamente adelante
+          let after_open_brace = !before_close_brace
+            && cursor.x >= 1
+            && matches!(line_chars[cursor.x - 1], '{' | '[' | '(' | '\'' | '"');
+
+          if before_close_brace {
+            // partir la línea: el '}' queda en la cola
+            let byte_idx = char_to_byte_idx(&lines[cursor.y], cursor.x);
+            let tail = lines[cursor.y].split_off(byte_idx);
+
+            // línea intermedia con indent extra (donde queda el cursor)
+            let inner_indent = format!("{}  ", current_indent);
+            lines.insert(cursor.y + 1, inner_indent.clone());
+
+            // línea del '}' con el indent original
+            lines.insert(cursor.y + 2, format!("{}{}", current_indent, tail));
+
+            cursor.y += 1;
+            cursor.x = inner_indent.len();
+          } else if after_open_brace {
+            // un solo salto con indent extra, lo que haya después del '{'  va a la nueva línea
+            let byte_idx = char_to_byte_idx(&lines[cursor.y], cursor.x);
+            let tail = lines[cursor.y].split_off(byte_idx);
+
+            let inner_indent = format!("{}  ", current_indent);
+            lines.insert(cursor.y + 1, format!("{}{}", inner_indent, tail.trim_start()));
+
+            cursor.y += 1;
+            cursor.x = inner_indent.len();
           } else {
-            dirty = true;
-            // detectar el indent actual (espacios/tabs al inicio de la línea)
-            let current_indent: String = lines[cursor.y]
-              .chars()
-              .take_while(|c| *c == ' ' || *c == '\t')
-              .collect();
-  
-            let line_chars: Vec<char> = lines[cursor.y].chars().collect();
-  
-            // caso 1: cursor justo antes de un cierre → dos saltos: indent + línea del cierre
-            let before_close_brace = cursor.x < line_chars.len()
-              && matches!(line_chars[cursor.x], '}' | ']' | ')' | '\'' | '"');
-   
-            // caso 2: cursor justo después de una apertura, sin cierre inmediatamente adelante
-            let after_open_brace = !before_close_brace
-              && cursor.x >= 1
-              && matches!(line_chars[cursor.x - 1], '{' | '[' | '(' | '\'' | '"');
-  
-            if before_close_brace {
-              // partir la línea: el '}' queda en la cola
-              let byte_idx = char_to_byte_idx(&lines[cursor.y], cursor.x);
-              let tail = lines[cursor.y].split_off(byte_idx);
-  
-              // línea intermedia con indent extra (donde queda el cursor)
-              let inner_indent = format!("{}  ", current_indent);
-              lines.insert(cursor.y + 1, inner_indent.clone());
-  
-              // línea del '}' con el indent original
-              lines.insert(cursor.y + 2, format!("{}{}", current_indent, tail));
-  
-              cursor.y += 1;
-              cursor.x = inner_indent.len();
-            } else if after_open_brace {
-              // un solo salto con indent extra, lo que haya después del '{'  va a la nueva línea
-              let byte_idx = char_to_byte_idx(&lines[cursor.y], cursor.x);
-              let tail = lines[cursor.y].split_off(byte_idx);
-  
-              let inner_indent = format!("{}  ", current_indent);
-              lines.insert(cursor.y + 1, format!("{}{}", inner_indent, tail.trim_start()));
-  
-              cursor.y += 1;
-              cursor.x = inner_indent.len();
-            } else {
-              let byte_idx = char_to_byte_idx(&lines[cursor.y], cursor.x);
-              let new_line = lines[cursor.y].split_off(byte_idx);
-              lines.insert(cursor.y + 1, format!("{}{}", current_indent, new_line));
-              cursor.y += 1;
-              cursor.x = current_indent.len();
-            }
+            let byte_idx = char_to_byte_idx(&lines[cursor.y], cursor.x);
+            let new_line = lines[cursor.y].split_off(byte_idx);
+            lines.insert(cursor.y + 1, format!("{}{}", current_indent, new_line));
+            cursor.y += 1;
+            cursor.x = current_indent.len();
           }
+        
         },
 
         // backspace
         KeyCode::Backspace => {
-          if terminal_focus {
-            if let Some(ref mut term) = terminal {
-              term.backspace();
-            }
-          } else {
           if has_selection(&selection_start, &cursor) {
             delete_selection(&mut lines, &mut cursor, &mut selection_start);
             dirty = true;
@@ -694,12 +693,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
           } else if cursor.y > 0 {
             dirty = true;
             let current = lines.remove(cursor.y);
-            
+          
             cursor.y -= 1;
             cursor.x = line_len_chars(&lines[cursor.y]);
             lines[cursor.y].push_str(&current);
           }
-          }
+
         },
 
         _ => {}

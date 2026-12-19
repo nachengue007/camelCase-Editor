@@ -2,7 +2,7 @@ use std::io::{ Stdout, Write, stdout };
 use crossterm::cursor::{ Hide, MoveTo, Show };
 use crossterm::queue;
 use crossterm::terminal::{ BeginSynchronizedUpdate, Clear, ClearType, EndSynchronizedUpdate };
-use crossterm::style::{ Color, ResetColor, SetBackgroundColor, SetForegroundColor };
+use crossterm::style::{ Attribute, Color, ResetColor, SetAttribute, SetBackgroundColor, SetForegroundColor };
 
 use crate::CursorPos;
 use crate::PopupMode;
@@ -86,6 +86,19 @@ impl Layout {
   }
 }
 
+/// Filas y columnas del panel de la terminal (el tamaño que tiene que tener el PTY).
+pub fn terminal_size(ui_lines: usize) -> std::io::Result<(u16, u16)> {
+  let layout = Layout::new(true, ui_lines)?;
+  let rows = terminal_rows(&layout).max(1);
+  let cols = layout.panel_width.max(1);
+  Ok((rows.min(u16::MAX as usize) as u16, cols.min(u16::MAX as usize) as u16))
+}
+
+/// Filas de salida de la terminal: desde abajo del header del panel hasta arriba del status.
+fn terminal_rows(layout: &Layout) -> usize {
+  layout.visible.saturating_sub(1)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn draw(
   lines: &[String],
@@ -136,8 +149,9 @@ pub fn draw(
     let popup_data = mode.to_popup();
     draw_popup(&popup_data, layout.width, layout.height)?;
   } else {
-    place_cursor(&mut out, &layout, ui_lines, cursor, scroll_x, scroll_y, terminal, terminal_focus)?;
-    queue!(out, Show)?;
+    if place_cursor(&mut out, &layout, ui_lines, cursor, scroll_x, scroll_y, terminal, terminal_focus)? {
+      queue!(out, Show)?;
+    }
   }
 
   queue!(out, EndSynchronizedUpdate)?;
@@ -245,35 +259,87 @@ fn draw_terminal(
 ) -> DrawResult {
   let panel_x = layout.panel_x as u16;
   let panel_width = layout.panel_width;
-  let input_area_y = layout.height.saturating_sub(2); // fila encima del status
-  let output_lines = layout.visible.saturating_sub(1); // -1 para el input
 
   // Header del panel
   queue!(out, MoveTo(panel_x, ui_lines as u16), SetForegroundColor(Color::Black), SetBackgroundColor(Color::Red))?;
-  let focus_marker = if terminal_focus { " [foco]" } else { "" };
-  let header = format!(" {}{}  {}", term.shell, focus_marker, term.cwd);
+  let mut marks = String::new();
+  if terminal_focus { marks.push_str(" [foco]"); }
+  if term.is_scrolled() { marks.push_str(" [historial: AvPág para volver]"); }
+  if term.exited { marks.push_str(" [terminada: Ctrl+2 para cerrar]"); }
+  let header = format!(" {}{}  {}", term.shell, marks, term.cwd);
   write!(out, "{}", fit_width(&header, panel_width))?;
   queue!(out, ResetColor)?;
 
-  // Output de la terminal
-  let output_start_y = ui_lines + 1;
-  for row in 0..output_lines.saturating_sub(1) {
-    let line_idx = term.scroll_y.saturating_sub(output_lines.saturating_sub(2)) + row;
-    let draw_y = output_start_y + row;
-
-    queue!(out, MoveTo(panel_x, draw_y as u16))?;
-    let content = match term.lines.get(line_idx) {
-      Some(l) => fit_width(l, panel_width),
-      None => " ".repeat(panel_width),
-    };
-    write!(out, "{}", content)?;
+  // Pantalla emulada, celda por celda; las celdas seguidas con el mismo estilo
+  // se escriben juntas para no mandar un cambio de color por cada letra
+  let screen = term.screen();
+  let start_y = ui_lines + 1;
+  for row in 0..terminal_rows(layout) {
+    queue!(out, MoveTo(panel_x, (start_y + row) as u16))?;
+    let mut run = String::new();
+    let mut run_style = CellStyle::default();
+    let mut col = 0;
+    while col < panel_width {
+      let (text, style) = match screen.cell(row as u16, col as u16) {
+        // la segunda mitad de un caracter ancho (ej. un emoji) ya se dibujó con la primera
+        Some(cell) if cell.is_wide_continuation() => { col += 1; continue; }
+        Some(cell) if cell.has_contents() => (cell.contents(), CellStyle::of(cell)),
+        Some(cell) => (" ", CellStyle::of(cell)),
+        None => (" ", CellStyle::default()),
+      };
+      if style != run_style && !run.is_empty() {
+        write_run(out, &run, run_style)?;
+        run.clear();
+      }
+      run_style = style;
+      run.push_str(text);
+      col += 1;
+    }
+    write_run(out, &run, run_style)?;
   }
+  Ok(())
+}
 
-  // Input de la terminal
-  queue!(out, MoveTo(panel_x, input_area_y as u16), SetForegroundColor(Color::Black), SetBackgroundColor(Color::DarkGrey))?;
-  let input_display = format!("> {}", term.input);
-  write!(out, "{}", fit_width(&input_display, panel_width))?;
-  queue!(out, ResetColor)?;
+/// Colores y atributos de una celda de la terminal
+#[derive(Clone, Copy, PartialEq, Default)]
+struct CellStyle {
+  fg: vt100::Color,
+  bg: vt100::Color,
+  bold: bool,
+  underline: bool,
+  inverse: bool,
+}
+
+impl CellStyle {
+  fn of(cell: &vt100::Cell) -> Self {
+    CellStyle {
+      fg: cell.fgcolor(),
+      bg: cell.bgcolor(),
+      bold: cell.bold(),
+      underline: cell.underline(),
+      inverse: cell.inverse(),
+    }
+  }
+}
+
+fn vt_color(c: vt100::Color) -> Color {
+  match c {
+    vt100::Color::Default => Color::Reset,
+    vt100::Color::Idx(i) => Color::AnsiValue(i),
+    vt100::Color::Rgb(r, g, b) => Color::Rgb { r, g, b },
+  }
+}
+
+fn write_run(out: &mut Stdout, text: &str, style: CellStyle) -> DrawResult {
+  if text.is_empty() {
+    return Ok(());
+  }
+  queue!(out, SetForegroundColor(vt_color(style.fg)), SetBackgroundColor(vt_color(style.bg)))?;
+  if style.bold { queue!(out, SetAttribute(Attribute::Bold))?; }
+  if style.underline { queue!(out, SetAttribute(Attribute::Underlined))?; }
+  if style.inverse { queue!(out, SetAttribute(Attribute::Reverse))?; }
+  write!(out, "{}", text)?;
+  queue!(out, SetAttribute(Attribute::Reset), ResetColor)?;
   Ok(())
 }
 
@@ -306,6 +372,7 @@ fn draw_status(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Pone el cursor donde corresponde. Retorna false si no hay que mostrarlo.
 fn place_cursor(
   out: &mut Stdout,
   layout: &Layout,
@@ -315,17 +382,18 @@ fn place_cursor(
   scroll_y: usize,
   terminal: &Option<TerminalPane>,
   terminal_focus: bool,
-) -> DrawResult {
+) -> std::io::Result<bool> {
   if terminal_focus {
-    // cursor al final del input de la terminal
-    if let Some(term) = terminal {
-      let input_area_y = layout.height.saturating_sub(2) as u16;
-      // contar caracteres (no bytes) para que el cursor no se corra con 'ñ' o acentos
-      let input_chars = term.input.chars().count();
-      let cx = (layout.panel_x + 2 + input_chars)
-        .min(layout.panel_x + layout.panel_width.saturating_sub(1)) as u16;
-      queue!(out, MoveTo(cx, input_area_y))?;
+    // el cursor de la terminal está donde lo dejó el programa que corre en ella
+    let Some(term) = terminal else { return Ok(false) };
+    let screen = term.screen();
+    if term.exited || term.is_scrolled() || screen.hide_cursor() {
+      return Ok(false);
     }
+    let (row, col) = screen.cursor_position();
+    let x = (layout.panel_x + col as usize).min(layout.panel_x + layout.panel_width.saturating_sub(1));
+    let y = ui_lines + 1 + row as usize;
+    queue!(out, MoveTo(x as u16, y as u16))?;
   } else {
     let screen_y = cursor.y.saturating_sub(scroll_y) + ui_lines;
     let screen_x = cursor
@@ -335,7 +403,7 @@ fn place_cursor(
       .min(layout.editor_width.saturating_sub(1));
     queue!(out, MoveTo(screen_x as u16, screen_y as u16))?;
   }
-  Ok(())
+  Ok(true)
 }
 
 pub fn is_separator(c: char) -> bool {
