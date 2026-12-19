@@ -71,7 +71,7 @@ impl Popup {
       "Ctrl/Alt + 1 -> Foco al editor",
       "Ctrl/Alt + 2 -> Abrir/Foco al terminal",
       "Ctrl + C (en la terminal) -> Cortar el programa",
-      "RePag/AvPag (en la terminal) -> Ver lo anterior",
+      "Ctrl+↑/↓ o RePag/AvPag (en la terminal) -> Ver lo anterior",
       "Shift + Flechas -> Seleccionar",
       "Ctrl + Flechas -> Mover por palabra",
       "Inicio/Home -> Mover al principio de la linea",

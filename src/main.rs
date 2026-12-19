@@ -319,7 +319,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let ctrl_only = key.modifiers.contains(KeyModifiers::CONTROL)
               && !key.modifiers.contains(KeyModifiers::ALT);
             match key.code {
-              // RePág/AvPág miran lo que ya salió por arriba de la pantalla
+              // Ctrl+↑/↓ (de a una línea) y RePág/AvPág (de a una pantalla) miran
+              // lo que ya salió por arriba; ↑/↓ solas van al shell (historial de comandos)
+              KeyCode::Up if ctrl_only => term.scroll_up(1),
+              KeyCode::Down if ctrl_only => term.scroll_down(1),
               KeyCode::PageUp => term.scroll_up(page),
               KeyCode::PageDown => term.scroll_down(page),
               // Ctrl+V pega en la terminal

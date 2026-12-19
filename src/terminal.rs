@@ -453,6 +453,22 @@ mod tests {
     let calc = "echo $((4000+321))";
     assert!(run(&mut t, calc, "4321"), "Ctrl+C no cortó el comando:\n{}", t.screen().contents());
     assert!(started.elapsed().as_secs() < 30);
+
+    // más líneas que la pantalla (12 filas): Ctrl+↑/↓ se mueven por el historial de a una
+    #[cfg(windows)]
+    let many = "1..40 | % { \"linea $_\" }";
+    #[cfg(not(windows))]
+    let many = "for i in $(seq 1 40); do echo linea $i; done";
+    assert!(run(&mut t, many, "linea 40"), "no apareció la salida:\n{}", t.screen().contents());
+    assert!(!t.is_scrolled());
+    t.scroll_up(1);
+    t.scroll_up(1);
+    assert_eq!(t.screen().scrollback(), 2);
+    t.scroll_down(1);
+    assert_eq!(t.screen().scrollback(), 1);
+    t.scroll_down(1);
+    t.scroll_down(1); // no baja más allá de la pantalla actual
+    assert!(!t.is_scrolled());
   }
 
   #[test]

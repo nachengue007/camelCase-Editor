@@ -264,7 +264,7 @@ fn draw_terminal(
   queue!(out, MoveTo(panel_x, ui_lines as u16), SetForegroundColor(Color::Black), SetBackgroundColor(Color::Red))?;
   let mut marks = String::new();
   if terminal_focus { marks.push_str(" [foco]"); }
-  if term.is_scrolled() { marks.push_str(" [historial: AvPág para volver]"); }
+  if term.is_scrolled() { marks.push_str(" [historial: Ctrl+↓/AvPág para volver]"); }
   if term.exited { marks.push_str(" [terminada: Ctrl+2 para cerrar]"); }
   let header = format!(" {}{}  {}", term.shell, marks, term.cwd);
   write!(out, "{}", fit_width(&header, panel_width))?;
