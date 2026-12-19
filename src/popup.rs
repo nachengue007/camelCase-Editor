@@ -52,7 +52,7 @@ pub enum PopupMode {
 
 /// Tamaño de los popups de guardar/abrir. Es fijo para que al cambiar de carpeta
 /// o mostrar la confirmación el recuadro no cambie y no queden restos dibujados.
-const PICKER_WIDTH: usize = 64;
+const PICKER_WIDTH: usize = 66;
 /// carpeta + campo + separador + filas + línea de estado, y 5 de marco/título/pie
 const PICKER_HEIGHT: usize = 3 + VISIBLE + 1 + 5;
 /// ancho útil para texto (marco y un espacio de cada lado)
@@ -67,7 +67,7 @@ impl Popup {
       "Ctrl + V -> Pegar",
       "Ctrl + S -> Guardar (pregunta el nombre si es nuevo)",
       "Ctrl + G -> Guardar como",
-      "Ctrl + O -> Abrir archivo",
+      "Ctrl + O -> Abrir archivo o elegir carpeta",
       "Ctrl/Alt + 1 -> Foco al editor",
       "Ctrl/Alt + 2 -> Abrir/Foco al terminal",
       "Ctrl + C (en la terminal) -> Cortar el programa",
@@ -107,6 +107,7 @@ fn picker_popup(title: &str, picker: &Picker, saving: bool) -> Popup {
   for row in rows.iter().skip(scroll).take(VISIBLE) {
     lines.push(match row {
       Row::New(name) => PopupLine::new(format!("+ nuevo archivo: {}", name), LineStyle::Normal),
+      Row::UseDir => PopupLine::new("✓ usar esta carpeta", LineStyle::Normal),
       Row::Parent => PopupLine::new("▸ ..  (carpeta de arriba)", LineStyle::Folder),
       Row::Folder(name) => PopupLine::new(format!("▸ {}", name), LineStyle::Folder),
       Row::File(name) => PopupLine::new(format!("  {}", name), LineStyle::Normal),
@@ -170,7 +171,7 @@ impl PopupMode {
     match self {
       PopupMode::Save { confirm: Some(path), .. } => confirm_popup(path),
       PopupMode::Save { picker, confirm: None } => picker_popup("Guardar archivo", picker, true),
-      PopupMode::Open { picker } => picker_popup("Abrir archivo", picker, false),
+      PopupMode::Open { picker } => picker_popup("Abrir archivo o carpeta", picker, false),
       PopupMode::Help => Popup::help(),
     }
   }
@@ -295,7 +296,8 @@ mod tests {
     assert_eq!(pocos.lines.len(), muchos.lines.len());
     // todas las líneas entran entre el título y el pie
     assert!(pocos.lines.len() <= pocos.height - 5);
-    assert!(muchos.lines.last().unwrap().text.starts_with("1-10 de 40"));
+    // 40 archivos + la fila "usar esta carpeta"
+    assert!(muchos.lines.last().unwrap().text.starts_with("1-10 de 41"));
   }
 
   #[test]

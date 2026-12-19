@@ -223,7 +223,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 PickerEvent::ChangeDir(dir) => change_dir = Some(dir),
                 PickerEvent::Message(m) => message = Some(m.to_string()),
-                PickerEvent::None => {}
+                // solo existe en el popup de abrir
+                PickerEvent::ChooseDir(_) | PickerEvent::None => {}
               }
             }
           }
@@ -234,6 +235,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
               match picker.handle_key(key.code, key.modifiers) {
                 PickerEvent::Accept(path) => open_path = Some(path),
+                // posicionarse en la carpeta: es desde donde arrancan los popups y la terminal
+                PickerEvent::ChooseDir(dir) => {
+                  message = Some(format!("Carpeta actual: {}", dir));
+                  current_dir = dir;
+                  close = true;
+                }
                 PickerEvent::ChangeDir(dir) => change_dir = Some(dir),
                 PickerEvent::Message(m) => message = Some(m.to_string()),
                 PickerEvent::None => {}

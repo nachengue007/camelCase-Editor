@@ -4,6 +4,7 @@
 // - ↑/↓ eligen una fila, Enter la usa, Tab completa lo escrito.
 // - Backspace con el filtro vacío o Ctrl+↑ suben a la carpeta de arriba.
 // - Al guardar, si no se elige ninguna fila se usa lo escrito como nombre nuevo.
+// - Al abrir, la primera fila ("usar esta carpeta") elige la carpeta en vez de un archivo.
 //
 // No lista carpetas: cuando hay que cambiar de carpeta devuelve PickerEvent::ChangeDir
 // y main hace la lectura del disco. Así la lógica se puede testear con listas inventadas.
@@ -23,6 +24,8 @@ pub enum PickerEvent {
   ChangeDir(String),
   /// Guardar o abrir esta ruta
   Accept(String),
+  /// Usar esta carpeta como carpeta de trabajo (solo en el popup de abrir)
+  ChooseDir(String),
   /// Aviso para la barra de estado
   Message(&'static str),
 }
@@ -32,6 +35,8 @@ pub enum PickerEvent {
 pub enum Row<'a> {
   /// "+ nuevo archivo: ..." (solo al guardar, con un nombre que no existe)
   New(&'a str),
+  /// "usar esta carpeta" (solo al abrir, con el filtro vacío)
+  UseDir,
   /// ".."
   Parent,
   Folder(&'a str),
@@ -48,7 +53,8 @@ pub struct Picker {
   pub query: String,
   /// Índices de `entries` que coinciden con `query`, en el orden en que se muestran
   filtered: Vec<usize>,
-  /// Posición elegida dentro de `filtered`. None = ninguna (al guardar: usar lo escrito)
+  /// Posición elegida dentro de `filtered`. None = la fila de arriba de la lista
+  /// (al guardar: usar lo escrito; al abrir: usar la carpeta), o ninguna
   selected: Option<usize>,
   /// Primera fila visible
   scroll: usize,
@@ -145,29 +151,32 @@ impl Picker {
     self.fix_scroll();
   }
 
-  /// true si arriba de la lista va la fila "+ nuevo archivo"
-  fn has_new_row(&self) -> bool {
-    self.saving
-      && !self.query.trim().is_empty()
-      && !self.filtered.iter().any(|&i| self.entries[i] == self.query)
+  /// Fila extra arriba de la lista (la que corresponde a `selected = None`):
+  /// al guardar "+ nuevo archivo" si lo escrito no existe; al abrir "usar esta carpeta"
+  /// si no hay nada escrito (con un filtro se está buscando un archivo, no la carpeta)
+  fn top_row(&self) -> Option<Row<'_>> {
+    if self.saving {
+      let exists = self.filtered.iter().any(|&i| self.entries[i] == self.query);
+      (!self.query.trim().is_empty() && !exists).then_some(Row::New(&self.query))
+    } else {
+      self.query.is_empty().then_some(Row::UseDir)
+    }
   }
 
   /// Todas las filas de la lista, en orden
   pub fn rows(&self) -> Vec<Row<'_>> {
     let mut rows = Vec::with_capacity(self.filtered.len() + 1);
-    if self.has_new_row() {
-      rows.push(Row::New(&self.query));
-    }
+    rows.extend(self.top_row());
     rows.extend(self.filtered.iter().map(|&i| row_of(&self.entries[i])));
     rows
   }
 
   /// Índice dentro de `rows()` de la fila elegida
   pub fn selected_row(&self) -> Option<usize> {
-    let offset = usize::from(self.has_new_row());
+    let has_top = self.top_row().is_some();
     match self.selected {
-      Some(i) => Some(i + offset),
-      None if self.has_new_row() => Some(0),
+      Some(i) => Some(i + usize::from(has_top)),
+      None if has_top => Some(0),
       None => None,
     }
   }
@@ -186,8 +195,9 @@ impl Picker {
     if n == 0 {
       return;
     }
-    // al guardar existe la posición -1 = "ninguna" (usar lo escrito)
-    let min = if self.saving { -1 } else { 0 };
+    // la posición -1 es la fila de arriba: al guardar existe siempre (usar lo escrito);
+    // al abrir, solo cuando se muestra "usar esta carpeta"
+    let min = if self.saving || self.top_row().is_some() { -1 } else { 0 };
     let current = self.selected.map_or(-1, |i| i as isize);
     let next = (current + delta).clamp(min, n - 1);
     self.selected = usize::try_from(next).ok();
@@ -264,6 +274,7 @@ impl Picker {
           PickerEvent::Accept(join(&self.dir, name))
         }
       }
+      None if self.query.is_empty() => PickerEvent::ChooseDir(self.dir.clone()),
       None => PickerEvent::Message("No hay archivos que coincidan con lo escrito"),
     }
   }
@@ -303,6 +314,7 @@ impl Picker {
   /// Qué haría Enter ahora, para la ayuda del pie del popup
   pub fn enter_hint(&self) -> &'static str {
     match self.selected_row().and_then(|r| self.rows().get(r).copied()) {
+      Some(Row::UseDir) => "Enter usar carpeta",
       Some(Row::Parent) | Some(Row::Folder(_)) => "Enter entrar",
       Some(Row::File(_)) if self.saving => "Enter reemplazar",
       Some(Row::File(_)) => "Enter abrir",
@@ -346,7 +358,7 @@ mod tests {
   #[test]
   fn el_padre_solo_aparece_sin_filtro() {
     let p = Picker::new("/x", entries(), "", false);
-    assert_eq!(p.rows()[0], Row::Parent);
+    assert_eq!(p.rows()[1], Row::Parent);
     let p = Picker::new("/x", entries(), "s", false);
     assert!(!p.rows().contains(&Row::Parent));
   }
@@ -388,14 +400,36 @@ mod tests {
   }
 
   #[test]
-  fn abrir_no_tiene_fila_vacia() {
+  fn abrir_arranca_en_la_primera_entrada_y_arriba_esta_usar_carpeta() {
     let mut p = Picker::new("/x", entries(), "", false);
-    assert_eq!(p.selected_row(), Some(0));
+    assert_eq!(p.rows()[0], Row::UseDir);
+    // elegida queda ".." (como antes), no "usar esta carpeta"
+    assert_eq!(p.selected_row(), Some(1));
     key(&mut p, KeyCode::Up);
     assert_eq!(p.selected_row(), Some(0));
+    assert_eq!(p.enter_hint(), "Enter usar carpeta");
+    key(&mut p, KeyCode::Up); // no pasa de arriba de todo
+    assert_eq!(p.selected_row(), Some(0));
+    assert_eq!(key(&mut p, KeyCode::Enter), PickerEvent::ChooseDir("/x".to_string()));
+  }
+
+  #[test]
+  fn abrir_con_filtro_no_ofrece_usar_carpeta() {
+    let mut p = Picker::new("/x", entries(), "", false);
     type_text(&mut p, "zzz");
     assert_eq!(p.match_count(), 0);
+    assert!(p.rows().is_empty());
     assert!(matches!(key(&mut p, KeyCode::Enter), PickerEvent::Message(_)));
+    // un archivo se sigue abriendo como siempre
+    let mut p = Picker::new("/x", entries(), "", false);
+    type_text(&mut p, "cargo");
+    assert_eq!(key(&mut p, KeyCode::Enter), PickerEvent::Accept(join("/x", "Cargo.toml")));
+  }
+
+  #[test]
+  fn guardar_no_ofrece_usar_carpeta() {
+    let p = Picker::new("/x", entries(), "", true);
+    assert!(!p.rows().contains(&Row::UseDir));
   }
 
   #[test]
@@ -449,11 +483,12 @@ mod tests {
     for _ in 0..15 {
       key(&mut p, KeyCode::Down);
     }
-    assert_eq!(p.selected_row(), Some(15));
-    assert_eq!(p.scroll(), 15 + 1 - VISIBLE);
+    // fila 0 = "usar esta carpeta", así que el archivo 15 es la fila 16
+    assert_eq!(p.selected_row(), Some(16));
+    assert_eq!(p.scroll(), 16 + 1 - VISIBLE);
     key(&mut p, KeyCode::PageUp);
-    assert_eq!(p.selected_row(), Some(5));
-    assert_eq!(p.scroll(), 5);
+    assert_eq!(p.selected_row(), Some(6));
+    assert_eq!(p.scroll(), 6);
   }
 
   #[test]
