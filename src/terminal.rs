@@ -12,6 +12,29 @@ use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 const DEFAULT_COLS: u16 = 220;
 const DEFAULT_ROWS: u16 = 50;
 
+/// Lo que se manda al PTY para borrar un caracter.
+/// En Windows (ConPTY + PSReadLine) funciona BS, espacio, BS.
+/// En Linux/macOS la tecla de borrar de la terminal es DEL (0x7f): un BS suelto
+/// lo entienden bash/zsh, pero programas como `cat` o `input()` de Python
+/// lo reciben como texto.
+#[cfg(windows)]
+const ERASE: &[u8] = b"\x08 \x08";
+#[cfg(not(windows))]
+const ERASE: &[u8] = b"\x7f";
+
+/// Bytes para borrar `n` caracteres del input en el PTY.
+fn erase_sequence(n: usize) -> Vec<u8> {
+  ERASE.repeat(n)
+}
+
+/// Nombre corto del shell para el header: "/bin/bash" -> "bash".
+fn shell_name(shell: &str) -> String {
+  std::path::Path::new(shell)
+    .file_name()
+    .map(|n| n.to_string_lossy().to_string())
+    .unwrap_or_else(|| shell.to_string())
+}
+
 /// Detecta el mejor shell disponible dependiendo el sistema operativo.
 fn detect_shell() -> String {
   #[cfg(windows)]
@@ -99,7 +122,7 @@ pub struct TerminalPane {
   pub input: String,
   /// Directorio de trabajo (mostrado en el header)
   pub cwd: String,
-  /// Shell en uso
+  /// Nombre del shell en uso (solo para mostrar, ej. "bash")
   pub shell: String,
   /// Historial de comandos
   history: Vec<String>,
@@ -193,12 +216,12 @@ impl TerminalPane {
       _master: pair.master,
       stdin_tx,
       stdout_rx,
-      lines:        vec![format!("  {} — {}", shell, cwd)],
+      lines:        vec![format!("  {} — {}", shell_name(&shell), cwd)],
       scroll_y:     0,
       input:        String::new(),
       cwd,
-      shell,
-      history:      Vec::new(),
+      shell:        shell_name(&shell),
+      history:     Vec::new(),
       history_idx:   None,
       input_backup:  String::new(),
       suppress_echo: false,
@@ -246,7 +269,7 @@ impl TerminalPane {
   pub fn backspace(&mut self) {
     if self.input.pop().is_some() {
       self.suppress_echo = true;
-      self.write_raw(b"\x08 \x08");
+      self.write_raw(ERASE);
     }
   }
 
@@ -307,16 +330,11 @@ impl TerminalPane {
   /// Reemplaza el input actual enviando backspaces al PTY para borrar
   /// lo que ya se escribio, y luego los nuevos caracteres.
   fn replace_input(&mut self, new: &str) {
-    // Borrar lo que hay
-    let n = self.input.len();
+    // Borrar lo que hay: un borrado por caracter, no por byte
+    // (con len() una 'ñ' contaba como 2 y se comia parte del prompt)
+    let n = self.input.chars().count();
     if n > 0 {
-      // n veces: BS + space + BS
-      let erase: Vec<u8> = std::iter::repeat(b"\x08 \x08".as_slice())
-        .take(n)
-        .flatten()
-        .copied()
-        .collect();
-      self.write_raw(&erase);
+      self.write_raw(&erase_sequence(n));
     }
     // Escribir el nuevo
     self.input = new.to_string();
@@ -338,7 +356,7 @@ impl TerminalPane {
 
 #[cfg(test)]
 mod tests {
-  use super::strip_ansi;
+  use super::{erase_sequence, shell_name, strip_ansi, ERASE};
 
   #[test]
   fn quita_colores_csi() {
@@ -358,6 +376,21 @@ mod tests {
     assert_eq!(strip_ansi(t), "PS C:\\>");
     // terminado con ST (ESC \)
     assert_eq!(strip_ansi("\x1b]0;C:\\x\x1b\\listo"), "listo");
+  }
+
+  #[test]
+  fn nombre_corto_del_shell() {
+    assert_eq!(shell_name("/bin/bash"), "bash");
+    assert_eq!(shell_name("/usr/bin/zsh"), "zsh");
+    assert_eq!(shell_name("pwsh"), "pwsh");
+  }
+
+  #[test]
+  fn borrado_por_caracter_no_por_byte() {
+    // "ñandú" son 5 caracteres pero 7 bytes: tienen que ser 5 borrados
+    let n = "ñandú".chars().count();
+    assert_eq!(erase_sequence(n), ERASE.repeat(5));
+    assert!(erase_sequence(0).is_empty());
   }
 
   #[test]

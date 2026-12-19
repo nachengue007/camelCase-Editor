@@ -409,16 +409,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
       let mut what = if terminal_focus { Redraw::TERMINAL } else { Redraw::EDITOR };
 
       match key.code {
-        // foco al editor
+        // foco al editor.
+        // Alt+1 es la alternativa para Linux: la mayoria de las terminales
+        // no mandan nada distinto para Ctrl+1 (llega como un '1' comun).
         KeyCode::Char('1')
-          if key.modifiers.contains(KeyModifiers::CONTROL) => {
+          if key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
             terminal_focus = false;
             what = Redraw::TERMINAL; // el header de la terminal muestra [foco]
           },
 
-        // toggle terminal / foco al terminal
+        // toggle terminal / foco al terminal (Alt+2 por lo mismo que Alt+1)
         KeyCode::Char('2')
-          if key.modifiers.contains(KeyModifiers::CONTROL) => {
+          if key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
             if terminal.is_none() {
               match TerminalPane::new(&current_dir) {
                 Ok(t) => { terminal = Some(t); terminal_focus = true; scroll_x = 0; }
