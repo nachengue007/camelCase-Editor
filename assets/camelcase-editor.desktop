@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=camelCase Editor
+GenericName=Editor de texto
+Comment=Editor de texto en la terminal
+Exec=camelCaseEditor %f
+Icon=camelcase-editor
+Terminal=true
+Categories=Utility;TextEditor;Development;
+MimeType=text/plain;
+Keywords=editor;texto;terminal;
