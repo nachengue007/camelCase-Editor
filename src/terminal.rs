@@ -274,11 +274,6 @@ impl TerminalPane {
     self.write_raw(b"\r");
   }
 
-  /// Ctrl+C — interrumpe el proceso actual.
-  pub fn send_interrupt(&self) {
-    self.write_raw(b"\x03");
-  }
-
   // Historial
 
   pub fn history_prev(&mut self) {
@@ -338,5 +333,36 @@ impl TerminalPane {
 
   pub fn scroll_down(&mut self, visible: usize) {
     if self.scroll_y + visible < self.lines.len() { self.scroll_y += 1; }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::strip_ansi;
+
+  #[test]
+  fn quita_colores_csi() {
+    assert_eq!(strip_ansi("\x1b[31mhola\x1b[0m"), "hola");
+    assert_eq!(strip_ansi("\x1b[1;32mok\x1b[K"), "ok");
+  }
+
+  #[test]
+  fn quita_titulo_osc() {
+    assert_eq!(strip_ansi("\x1b]0;titulo\x07texto"), "texto");
+  }
+
+  #[test]
+  fn ignora_bel_y_cr() {
+    assert_eq!(strip_ansi("a\x07b\r"), "ab");
+  }
+
+  #[test]
+  fn backspace_borra_el_anterior() {
+    assert_eq!(strip_ansi("ab\x08c"), "ac");
+  }
+
+  #[test]
+  fn texto_normal_no_cambia() {
+    assert_eq!(strip_ansi("PS C:\\Users> ñandú"), "PS C:\\Users> ñandú");
   }
 }

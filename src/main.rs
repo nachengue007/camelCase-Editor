@@ -417,13 +417,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
           // si el foco esta en la terminal
           if terminal_focus {
             if let Some(ref mut term) = terminal {
-              if key.modifiers.contains(KeyModifiers::CONTROL) && c == 'c' {
-                term.send_interrupt();
-              } else {
-                // push_char envía el carácter al PTY inmediatamente
-                // evitando el beep que ocurre cuando el PTY no recibe input
-                term.push_char(c);
-              }
+              // push_char envía el carácter al PTY inmediatamente
+              // evitando el beep que ocurre cuando el PTY no recibe input
+              term.push_char(c);
             }
           } else {
             if has_selection(&selection_start, &cursor) {
