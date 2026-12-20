@@ -71,7 +71,7 @@ pub fn delete_selection(lines: &mut Vec<String>, cursor: &mut CursorPos, selecti
   *selection = None;
 }
 
-pub fn get_selected_text(lines: &Vec<String>, cursor: &CursorPos, selection: &Option<CursorPos>) -> Option<String> {
+pub fn get_selected_text(lines: &[String], cursor: &CursorPos, selection: &Option<CursorPos>) -> Option<String> {
   let Some(start) = selection else { return None };
   let mut start = *start;
   let mut end = *cursor;
@@ -97,8 +97,8 @@ pub fn get_selected_text(lines: &Vec<String>, cursor: &CursorPos, selection: &Op
     }
 
     // líneas intermedias
-    for y in (start.y + 1)..end.y {
-      result.push_str(&lines[y]);
+    for line in &lines[start.y + 1..end.y] {
+      result.push_str(line);
       result.push('\n');
     }
 
@@ -130,8 +130,8 @@ pub fn paste_text(lines: &mut Vec<String>, cursor: &mut CursorPos, selection: &m
     let tail = lines[cursor.y].split_off(byte_idx);
     lines[cursor.y].push_str(parts[0]);
 
-    for i in 1..parts.len() {
-      lines.insert(cursor.y + i, parts[i].to_string());
+    for (i, part) in parts.iter().enumerate().skip(1) {
+      lines.insert(cursor.y + i, part.to_string());
     }
 
     let last = cursor.y + parts.len() - 1;

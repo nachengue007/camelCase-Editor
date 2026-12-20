@@ -1,7 +1,7 @@
 use std::fs;
 use std::io;
 
-pub fn save_file(path: &str, lines: &Vec<String>) -> io::Result<()> {
+pub fn save_file(path: &str, lines: &[String]) -> io::Result<()> {
   let content = lines.join("\n");
   fs::write(path, content)
 }
