@@ -1,3 +1,7 @@
 # archivos que se usan en Linux: siempre con saltos de línea LF
 *.sh text eol=lf
 *.desktop text eol=lf
+
+# el video (Remotion, Python) es una herramienta aparte: que no cuente en los
+# lenguajes del repo en GitHub (el editor está escrito 100% en Rust)
+# video/** linguist-vendored

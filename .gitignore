@@ -2,3 +2,7 @@
 archivo.txt
 # instaladores y paquetes generados (installer/, Releases)
 /dist
+
+# video (Remotion): dependencias y videos generados
+/video
+/examples
